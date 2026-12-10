@@ -1,0 +1,137 @@
+id = "isaddam.apipost-helper"
+name = "Apipost Helper"
+version = "0.1.1"
+description = "扫描 Spring Controller，生成接口树，一键同步到 Apipost，并在内置 HTTP Client 中调试。"
+authors = ["iSaddam"]
+license = "MIT"
+homepage = "https://github.com/iSaddam/OpenIdea-Apipost-Helper"
+categories = ["frameworks", "tools"]
+engines.openidea = "^1.22"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:endpoints", "on-command:*"]
+
+[capabilities]
+required = ["project.read", "storage", "events", "secrets"]
+optional = [
+    "net:open.apipost.net",
+    "net:setting:serverUrl",
+    "net.http:setting:serverUrl",
+    "net:ask",
+    "project.write",
+]
+
+[capabilities.reasons]
+"net:open.apipost.net" = "同步接口到 Apipost 云端。"
+"net:setting:serverUrl" = "使用自建的 Apipost 服务地址（HTTPS）。"
+"net.http:setting:serverUrl" = "使用自建的 Apipost 服务地址（HTTP 内网）。"
+"net:ask" = "首次访问未声明的 Apipost 域名时向你确认。"
+"project.write" = "把生成的 .http 请求写到项目的 .apipost 目录。"
+
+[[contributes.secrets]]
+name = "apipost-token"
+label = "Apipost Token"
+description = "Apipost 个人令牌，用于同步接口；保存在系统钥匙串。"
+
+[contributes.settings]
+title = "Apipost"
+schema = "settings.schema.json"
+
+[[contributes.commands]]
+id = "refresh"
+title = "Apipost: 刷新接口树"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "upload"
+title = "Apipost: 上传选中接口"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "upload-file"
+title = "Apipost: 上传当前文件的接口"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "open-http"
+title = "Apipost: 生成 .http 请求"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "open-source"
+title = "Apipost: 跳到源码"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "select-project"
+title = "Apipost: 选择团队与项目"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "set-token"
+title = "Apipost: 设置 Token"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "test-connection"
+title = "Apipost: 测试连接"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "open-settings"
+title = "Apipost: 打开设置"
+category = "Apipost"
+
+[[contributes.views]]
+id = "endpoints"
+title = "Apipost"
+icon = "plugin"
+location = "right"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "endpoints"
+command = "upload"
+when = "viewItemKind == e"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "endpoints"
+command = "open-http"
+when = "viewItemKind == e"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "endpoints"
+command = "open-source"
+when = "viewItemKind == e"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "endpoints"
+command = "upload"
+when = "viewItemKind == c"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "endpoints"
+command = "open-http"
+when = "viewItemKind == c"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "endpoints"
+command = "upload"
+when = "viewItemKind == p"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "endpoints"
+command = "open-http"
+when = "viewItemKind == p"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "upload-file"
+
+[[contributes.endpoints]]
+files = ["**/*.java", "**/*.kt"]
