@@ -1,0 +1,24 @@
+{
+  "properties": {
+    "parentId": { "type": "string", "title": "目标目录 ID", "description": "留 0 表示上传到项目根目录。", "default": "0" },
+    "hostPrefix": { "type": "string", "title": "接口 Host 前缀", "description": "上传时拼在接口路径前；留空则只传路径。", "default": "" },
+    "responseStrategy": { "type": "string", "title": "响应处理策略", "description": "1 覆盖成功和失败响应期望；-1 不覆盖。", "enum": ["1", "-1"], "default": "1" },
+    "annotationMappings": { "type": "string", "title": "自定义路由注解映射", "description": "每行 自定义注解=Spring注解，例如 MyGet=GetMapping。", "multiline": true, "default": "" }
+    ,
+    "paramNamingRule": { "type": "string", "title": "参数命名规则", "description": "上传时把参数名转成指定风格。", "enum": ["keep", "camel", "snake", "pascal", "flat", "upper", "macro", "title"], "default": "keep" }
+    ,
+    "uploadRouteType": { "type": "string", "title": "上传方式", "description": "module_class 自动创建模块和类目录；class 只建类目录；choose_dir 上传前手动选目录。", "enum": ["module_class", "class", "choose_dir"], "default": "module_class" }
+    ,
+    "paramFilterList": { "type": "string", "title": "参数过滤", "description": "每行一个参数名，上传时这些参数不写入接口。", "multiline": true, "default": "" }
+    ,
+    "paramMappingList": { "type": "string", "title": "参数映射", "description": "每行 原参数名=目标参数名，上传时按此改名。", "multiline": true, "default": "" }
+    ,
+    "paramHasParentField": { "type": "string", "title": "包含父类属性", "description": "1 表示请求体包含父类字段（分页基类等），0 表示只取本类字段。", "enum": ["1", "0"], "default": "1" }
+    ,
+    "uploadEnvName": { "type": "string", "title": "上传的环境名称", "description": "上传到 Apipost 云端的环境名；留空则执行命令时询问。", "default": "本地开发" }
+    ,
+    "uploadEnvServers": { "type": "string", "title": "上传的环境服务器", "description": "每行 名称=地址，例如 默认服务器=http://localhost:8080。", "multiline": true, "default": "默认服务器=http://localhost:8080" }
+    ,
+    "latestVersion": { "type": "string", "title": "可用的新版本号", "description": "填写后，状态栏会在版本不一致时提示升级；留空不提示。", "default": "" }
+  }
+}

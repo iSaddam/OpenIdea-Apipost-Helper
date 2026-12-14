@@ -1,0 +1,18 @@
+{
+  "properties": {
+    "defaultHost": { "type": "string", "title": "调试 Host", "description": "生成 .http 请求时使用的服务地址。", "default": "http://localhost:8080" },
+    "globalHeaders": { "type": "string", "title": "全局 Header", "description": "每行一个，例如 Authorization: Bearer xxx", "multiline": true, "default": "" },
+    "environment": { "type": "string", "title": "环境变量", "description": "每行一个 Name=value；调试时可用 {{Name}} 引用。", "multiline": true, "default": "" },
+    "authHeader": { "type": "string", "title": "认证 Header", "description": "例如 Authorization: Bearer {{token}}；留空则不加。", "default": "" }
+    ,
+    "authType": { "type": "string", "title": "认证方式", "description": "basic 用「用户名:密码」生成 Basic 头；bearer 直接作为 Bearer 令牌。", "enum": ["none", "basic", "bearer"], "default": "none" }
+    ,
+    "debugEnvs": { "type": "string", "title": "调试环境", "description": "每行 环境名=前缀地址，例如 测试环境=http://192.168.2.52:8090。", "multiline": true, "default": "" }
+    ,
+    "debugEnv": { "type": "string", "title": "当前调试环境", "description": "选中的调试环境名称；留空则用上面的默认 Host。", "default": "" }
+    ,
+    "responseWrap": { "type": "string", "title": "响应自动换行", "description": "1 表示响应正文按宽度换行显示。", "enum": ["1", "0"], "default": "1" }
+    ,
+    "authValue": { "type": "string", "title": "认证值", "description": "basic 填 用户名:密码；bearer 填令牌；留空则不发送认证头。", "default": "" }
+  }
+}

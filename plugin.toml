@@ -1,5 +1,6 @@
 id = "isaddam.apipost-helper"
 name = "Apipost Helper"
+icon = "icon.svg"
 version = "0.1.1"
 description = "扫描 Spring Controller，生成接口树，一键同步到 Apipost，并在内置 HTTP Client 中调试。"
 authors = ["iSaddam"]
@@ -8,23 +9,37 @@ homepage = "https://github.com/iSaddam/OpenIdea-Apipost-Helper"
 categories = ["frameworks", "tools"]
 engines.openidea = "^1.22"
 wasm = "dist/plugin.wasm"
-activation = ["on-view:endpoints", "on-command:*"]
+activation = ["on-view:endpoints", "on-view:manual", "on-command:*"]
 
 [capabilities]
 required = ["project.read", "storage", "events", "secrets"]
 optional = [
     "net:open.apipost.net",
+    "net:localhost",
+    "net:127.0.0.1",
+    "net.http:localhost",
+    "net.http:127.0.0.1",
     "net:setting:serverUrl",
     "net.http:setting:serverUrl",
+    "net:setting:defaultHost",
+    "net.http:setting:defaultHost",
     "net:ask",
+    "clipboard",
     "project.write",
 ]
 
 [capabilities.reasons]
 "net:open.apipost.net" = "同步接口到 Apipost 云端。"
+"net:localhost" = "调试本机 HTTPS 服务。"
+"net:127.0.0.1" = "调试本机 IPv4 回环服务。"
+"net.http:localhost" = "调试本机 HTTP 服务。"
+"net.http:127.0.0.1" = "调试本机 IPv4 回环 HTTP 服务。"
 "net:setting:serverUrl" = "使用自建的 Apipost 服务地址（HTTPS）。"
 "net.http:setting:serverUrl" = "使用自建的 Apipost 服务地址（HTTP 内网）。"
+"net:setting:defaultHost" = "调试设置中 defaultHost 指向的服务。"
+"net.http:setting:defaultHost" = "调试设置中 defaultHost 指向的 HTTP 服务。"
 "net:ask" = "首次访问未声明的 Apipost 域名时向你确认。"
+"clipboard" = "复制调试响应体。"
 "project.write" = "把生成的 .http 请求写到项目的 .apipost 目录。"
 
 [[contributes.secrets]]
@@ -34,7 +49,21 @@ description = "Apipost 个人令牌，用于同步接口；保存在系统钥匙
 
 [contributes.settings]
 title = "Apipost"
-schema = "settings.schema.json"
+
+[[contributes.settings.pages]]
+id = "connection"
+title = "连接"
+schema = "settings.connection.json"
+
+[[contributes.settings.pages]]
+id = "debugging"
+title = "调试"
+schema = "settings.debugging.json"
+
+[[contributes.settings.pages]]
+id = "upload"
+title = "上传与扫描"
+schema = "settings.upload.json"
 
 [[contributes.commands]]
 id = "refresh"
@@ -72,6 +101,36 @@ title = "Apipost: 设置 Token"
 category = "Apipost"
 
 [[contributes.commands]]
+id = "login-email"
+title = "Apipost: 账号密码登录"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "upload-env"
+title = "Apipost: 上传环境"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "open-records"
+title = "Apipost: 保存记录查询"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "help-doc"
+title = "Apipost: 帮助文档"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "contact-us"
+title = "Apipost: 联系我们"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "share"
+title = "Apipost: 生成分享链接"
+category = "Apipost"
+
+[[contributes.commands]]
 id = "test-connection"
 title = "Apipost: 测试连接"
 category = "Apipost"
@@ -81,57 +140,150 @@ id = "open-settings"
 title = "Apipost: 打开设置"
 category = "Apipost"
 
+[[contributes.commands]]
+id = "open-debug"
+title = "Apipost: 打开调试台"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "debug-current"
+title = "Apipost: 调试当前文件接口"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "pull"
+title = "Apipost: 拉取云端接口"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "copy-url"
+title = "Apipost: 复制完整地址"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "copy-path"
+title = "Apipost: 复制接口路径"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "copy-body"
+title = "Apipost: 复制请求体"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "copy-query"
+title = "Apipost: 复制查询参数"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "class-json"
+title = "Apipost: 类转 JSON"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "add-manual"
+title = "Apipost: 新增手工接口"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "remove-manual"
+title = "Apipost: 删除手工接口"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "add-manual-folder"
+title = "Apipost: 新建手动目录"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "rename-manual"
+title = "Apipost: 重命名手动接口或目录"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "debug"
+title = "Apipost: 调试这个接口"
+category = "Apipost"
+
+[[contributes.keymaps]]
+command = "open-debug"
+key = "Ctrl+Backslash"
+mac = "Meta+Backslash"
+
+[[contributes.keymaps]]
+command = "debug-current"
+key = "Alt+Backslash"
+mac = "Alt+Backslash"
+
+[[contributes.views]]
+id = "apipost-shell"
+title = "Apipost"
+group = "apipost"
+icon = "icon.svg"
+location = "right"
+when = "workspaceContains:__apipost_shell_never__"
+
 [[contributes.views]]
 id = "endpoints"
-title = "Apipost"
-icon = "plugin"
-location = "right"
+title = "自动 APIs"
+group = "apipost"
+web = "web/auto.html"
 
-[[contributes.menus]]
-menu = "viewItem.context"
-view = "endpoints"
-command = "upload"
-when = "viewItemKind == e"
-
-[[contributes.menus]]
-menu = "viewItem.context"
-view = "endpoints"
-command = "open-http"
-when = "viewItemKind == e"
-
-[[contributes.menus]]
-menu = "viewItem.context"
-view = "endpoints"
-command = "open-source"
-when = "viewItemKind == e"
-
-[[contributes.menus]]
-menu = "viewItem.context"
-view = "endpoints"
-command = "upload"
-when = "viewItemKind == c"
-
-[[contributes.menus]]
-menu = "viewItem.context"
-view = "endpoints"
-command = "open-http"
-when = "viewItemKind == c"
-
-[[contributes.menus]]
-menu = "viewItem.context"
-view = "endpoints"
-command = "upload"
-when = "viewItemKind == p"
-
-[[contributes.menus]]
-menu = "viewItem.context"
-view = "endpoints"
-command = "open-http"
-when = "viewItemKind == p"
+[[contributes.views]]
+id = "manual"
+title = "手动 APIs"
+group = "apipost"
+web = "web/manual.html"
 
 [[contributes.menus]]
 menu = "editor.context"
 command = "upload-file"
 
+[[contributes.menus]]
+menu = "editor.context"
+command = "copy-url"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "copy-path"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "copy-body"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "copy-query"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "class-json"
+
 [[contributes.endpoints]]
-files = ["**/*.java", "**/*.kt"]
+files = ["**/*.java"]
+
+[[contributes.providers]]
+kinds = ["line-markers"]
+languages = ["java"]
+
+[[contributes.statusBar]]
+id = "apipost-count"
+text = "Apipost"
+tooltip = "Apipost 接口数量"
+command = "refresh"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "upload-file"
+
+[[contributes.menus]]
+menu = "tools"
+command = "open-records"
+
+[[contributes.menus]]
+menu = "tools"
+command = "help-doc"
+
+[[contributes.menus]]
+menu = "tools"
+command = "contact-us"

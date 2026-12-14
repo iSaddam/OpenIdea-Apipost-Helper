@@ -4,24 +4,49 @@
 在侧栏形成「包 › Controller › 接口」树，双击跳源码，右键生成内置 HTTP Client
 请求或同步到 Apipost 云端。
 
-插件 API 1.22（OpenIDEA 0.1.59），构建产物 `dist/plugin.wasm`，约 395 KiB。
+插件 API 1.22（OpenIDEA 0.1.59），构建产物为 `dist/plugin.wasm`。
 
 ## 功能
 
 | 功能 | 入口 |
 | --- | --- |
-| 接口树 | 右侧工具窗口 **Apipost** |
+| 自动接口树 | 右侧工具窗口 **Apipost › 自动 APIs** |
+| 手动接口树 | **Apipost › 手动 APIs**：新建接口/目录、重命名、删除、调试、上传、拉取 |
+| 树内搜索 | 树工具栏「搜索」（可搜名称、路径、注释） |
 | 刷新扫描 | 树工具栏「刷新」/ `Apipost: 刷新接口树` |
 | 跳到源码 | 双击接口行，或右键「跳到源码」 |
 | 生成 `.http` | 树工具栏「生成 .http」，或右键接口/类/包 |
 | 上传到 Apipost | 树工具栏「全部上传」，或右键接口/类/包 |
 | 上传当前文件 | 编辑器右键 `Apipost: 上传当前文件的接口` |
+| 本地调试台 | 接口树选中接口后，下方请求区直接编辑并发送 |
+| 请求编辑 | 「Header / Query / Path / Body / Cookie / Response」切换，参数表可勾选、新增、删除和编辑行 |
+| Body 模式 | none / form-data / urlencoded / raw；raw 可选 JSON、XML、HTML、Text |
+| 发送历史 | 每接口最近 20 条，可看请求/响应并回填请求参数 |
+| 调试当前文件接口 | `Apipost: 调试当前文件接口` / `Alt+\` |
+| 拉取云端接口 | `Apipost: 拉取云端接口`（写出 `.apipost/remote.md`） |
+| 保存请求/响应记录 | 调试台「保存记录」（写出 `.apipost/records.json`）；「记录」标签页可查全部记录 |
+| 响应详情 | 发送后自动进入 Response：Pretty / Raw / Preview / Headers / Cookie |
+| 保存记录查询 | `Apipost: 保存记录查询` / 工具菜单 |
+| 帮助与联系 | 工具菜单「Apipost: 帮助文档」「联系我们」 |
+| 复制地址/路径/请求体 | 编辑器右键「Apipost: 复制完整地址」等 |
+| 类转 JSON | 编辑器右键「Apipost: 类转 JSON」 |
+| 手工接口 | 手动 APIs 页签支持目录层级；调试台「保存请求」可保留非敏感参数与 Body |
 | 选择团队与项目 | `Apipost: 选择团队与项目` |
 | 设置 Token | `Apipost: 设置 Token` |
+| 账号密码登录 | `Apipost: 账号密码登录` |
+| 上传环境 | `Apipost: 上传环境` / 树工具栏「分享」旁的命令 |
+| 生成分享链接 | 树工具栏「分享」/ `Apipost: 生成分享链接` |
 | 测试连接 | `Apipost: 测试连接` |
 
 同时注册了 `contributes.endpoints`，接口会出现在 OpenIDEA 的
 **Search Everywhere** 和 HTTP Client 的接口视图里。
+
+工具窗只有一个入口，内部是「自动 APIs / 手动 APIs」两个页签。两页都采用
+与 IDEA 版一致的上下分栏：上方是接口树，下方固定请求/响应区。自动接口树按
+模块 › 包 › 类 › 接口分层，手动接口树支持嵌套目录；选中接口后可直接在下方
+编辑 Query/Path/Header/Cookie/Body 并发送，Response 页签展示最近一次响应。
+顶部工具栏提供刷新、展开/折叠、上传、生成 `.http` 和环境切换，右键菜单提供
+跳源码、上传、复制地址、手动接口增删改等操作。
 
 ## 安装
 
@@ -38,11 +63,17 @@ openidea-plugin link .           # 开发期：直接加载本目录
 - `project.read` / `storage` / `events` / `secrets`（必需）
 - `project.write`：把生成的 `.http` 写进项目的 `.apipost/` 目录
 - `net:open.apipost.net`：同步接口
+- `net:localhost` / `net:127.0.0.1` 及对应 `net.http:`：在本机回环地址调试接口
+- `net:setting:defaultHost` / `net.http:setting:defaultHost`：调试设置里的默认 Host
 - `net:setting:serverUrl` / `net.http:setting:serverUrl` / `net:ask`：自建 Apipost 服务
+
+发送调试请求依赖 OpenIDEA 的网络权限。首次升级到包含 `net:localhost` 等新权限的
+版本后，需要在 **Settings › Plugins › Apipost Helper › 权限** 中确认一次；
+否则页面会提示 `permission denied`。
 
 ## 配置
 
-**Settings › Apipost**：
+**Settings › Plugins › Apipost** 分为连接、调试、上传与扫描三页：
 
 | 项 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -51,9 +82,25 @@ openidea-plugin link .           # 开发期：直接加载本目录
 | `language` | `zh-cn` | 同步时的 `Apipost-Language` |
 | `parentId` | `0` | 上传目标目录 ID，`0` 为项目根目录 |
 | `globalHeaders` | 空 | 每行一个 `Name: value`，写进每个请求 |
+| `hostPrefix` | 空 | 上传时拼在路径前的 Host，例如 `http://api.example.com` |
+| `responseStrategy` | `1` | `1` 覆盖成功/失败响应期望，`-1` 不覆盖 |
+| `annotationMappings` | 空 | 每行 `MyGet=GetMapping` 映射自定义注解 |
+| `paramNamingRule` | `keep` | 上传时参数名风格：keep/camel/snake/pascal/flat/upper/macro/title |
+| `uploadRouteType` | `module_class` | 上传方式：module_class 建模块+类目录，class 只建类目录，choose_dir 上传前选目录 |
+| `authType` / `authValue` | `none` / 空 | 调试台认证：basic 用 `用户名:密码`，bearer 用令牌 |
+| `paramFilterList` | 空 | 每行一个参数名，上传时剔除 |
+| `paramMappingList` | 空 | 每行 `原名=目标名`，上传时改名 |
+| `paramHasParentField` | `1` | 请求体是否包含父类字段 |
+| `uploadEnvName` / `uploadEnvServers` | 本地开发 / 默认服务器=… | 上传到云端的环境 |
+| `debugEnvs` / `debugEnv` | 空 | 每行 `环境名=前置地址`；树工具栏可临时切换当前环境 |
+| `responseWrap` | `1` | 响应正文自动换行 |
+| `latestVersion` | 空 | 填写后状态栏在版本不一致时提示升级 |
 
 Token 走系统钥匙串（`Apipost: 设置 Token`），不进配置、不进代码仓库。
 插件只把 secret 占位符放进请求头，由宿主填充明文。
+手动请求与发送历史写入插件存储前会清掉常见敏感字段与文件路径；项目内
+`.apipost/records.json` 也会对敏感请求字段做隐藏。响应下载仍只支持项目内文本，
+二进制响应可预览但暂不能保存；文件上传仅允许选择项目内文件。
 
 ## 与线上协议的差异
 
@@ -86,9 +133,16 @@ Token 走系统钥匙串（`Apipost: 设置 Token`），不进配置、不进代
 - `@RestController` / `@Controller` + `@RequestMapping` 基路径
 - `@GetMapping` / `@PostMapping` / `@PutMapping` / `@DeleteMapping` /
   `@PatchMapping` / `@RequestMapping(method = …)`
+- 一个方法声明多个路径（`@GetMapping({"a", "b"})`）
+- 路径常量（`@GetMapping(ApiPaths.USER)`）
+- Swagger `@ApiOperation` 摘要/描述、`@ApiIgnore` / `@Hidden` 忽略标记
+- `@Deprecated` 与 Javadoc `@deprecated`，树上标注「已废弃」
+- Javadoc `@param` / `@return` 描述
 - `@PathVariable` / `@RequestParam` / `@RequestBody` / `@RequestHeader` /
   `@CookieValue` / `@RequestPart`
-- DTO 字段展开：支持 `Outer.Inner` 静态内部类，并沿 `extends` 向上追三层（覆盖分页基类）
+- DTO 字段展开：支持 `Outer.Inner` 静态内部类、泛型、数组、嵌套对象，
+  并沿 `extends` 向上追三层（覆盖分页基类）
+- `@NotNull` / `@NotBlank` / `@Schema(requiredMode)` 必填标记
 
 扫描策略：先用 Find in Files 检索 `@RestController` / `@Controller` 定位
 Controller 文件，只解析这些文件；请求体 DTO 再按类名反查声明位置补齐。
@@ -99,9 +153,9 @@ Controller 文件，只解析这些文件；请求体 DTO 再按类名反查声�
 第一版**不做**：
 
 - 依赖 jar 里的类型解析（只扫项目内 `.java`）
-- 复杂泛型、接口继承的映射、自定义组合注解
-- 账号密码登录（只支持 Token）
-- Kotlin 源码（清单里预留了 `.kt`，扫描器目前只解析 Java 语法）
+- 接口继承和自定义组合注解仅支持已识别的 Java 声明与显式注解映射，重载及跨包同名场景待验证
+- Web 登录（当前支持 Token 与账号密码登录；成功登录尚待真实账号验证）
+- Kotlin / Scala 源码（按范围决定不做）
 
 ## 开发
 
@@ -117,5 +171,7 @@ openidea-plugin check .          # 只校验
 - `src/apipost.rs`：Apipost 协议（团队树、上传报文）
 - `src/http_file.rs`：`.http` 文本生成
 - `src/view.rs`：接口树渲染与 key 编解码
+- `src/web_view.rs`：Web 工具窗状态、消息协议与树/草稿序列化
+- `web/`：自动/手动 APIs 的 HTML、CSS 与交互脚本
 - `src/lib.rs`：命令、视图、endpoints provider
 

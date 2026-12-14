@@ -15,7 +15,7 @@ pub fn default_host() -> String {
 }
 
 /// 设置里配置的全局 Header，一行一个 `Name: value`。
-fn global_headers() -> Vec<String> {
+pub fn global_header_lines() -> Vec<String> {
     let raw = host::setting_string("globalHeaders").unwrap_or_default();
     raw.lines()
         .map(str::trim)
@@ -122,13 +122,29 @@ pub fn render_one(api: &Api, classes: &HashMap<String, ClassInfo>, host_url: &st
             out.push_str(&format!("# {line}\n"));
         }
     }
+    // 参数说明直接写成注释，省得用户回头翻源码确认每个字段的含义。
+    let mut params: Vec<&crate::scan::Param> = api.params.iter().collect();
+    params.sort_by_key(|p| p.order);
+    for p in params {
+        if p.description.is_empty() || p.description == p.ty {
+            continue;
+        }
+        out.push_str(&format!("# {}：{}\n", p.name, p.description));
+    }
     if !api.returns.is_empty() && api.returns != "void" {
         out.push_str(&format!("# 返回：{}\n", api.returns));
     }
+    if !api.returns_doc.is_empty() {
+        out.push_str(&format!("# 返回说明：{}\n", api.returns_doc));
+    }
     out.push_str(&format!("{} {}\n", api.method, url));
 
-    let headers = global_headers();
-    if api.params.iter().any(|p| p.kind == ParamKind::Body) {
+    let headers = global_header_lines();
+    let has_part = api.params.iter().any(|p| p.kind == crate::scan::ParamKind::Part);
+    if has_part {
+        // 文件接口的请求体由具体文件拼出来，这里只标注类型，避免生成假的 JSON。
+        out.push_str("Content-Type: multipart/form-data\n");
+    } else if api.params.iter().any(|p| p.kind == ParamKind::Body) {
         out.push_str("Content-Type: application/json\n");
     }
     for h in headers {
@@ -136,7 +152,7 @@ pub fn render_one(api: &Api, classes: &HashMap<String, ClassInfo>, host_url: &st
         out.push('\n');
     }
 
-    if let Some(body) = body_sample(api, classes) {
+    if let Some(body) = body_sample(api, classes).filter(|_| !has_part) {
         out.push('\n');
         out.push_str(&body);
         out.push('\n');

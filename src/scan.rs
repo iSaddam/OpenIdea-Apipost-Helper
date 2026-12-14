@@ -15,6 +15,8 @@ pub enum ParamKind {
     Header,
     Cookie,
     Form,
+    /// `@RequestPart`：文件或表单片段，走 multipart。
+    Part,
 }
 
 #[derive(Clone, Debug)]
@@ -24,6 +26,8 @@ pub struct Param {
     pub kind: ParamKind,
     pub required: bool,
     pub description: String,
+    /// 参数在源码里的顺序，生成表单时保持与签名一致。
+    pub order: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -31,16 +35,86 @@ pub struct Api {
     pub name: String,
     pub method: String,
     pub path: String,
+    /// 同一方法声明的其他路径（`@GetMapping({"a", "b"})`）。
+    /// 主路径单独放 `path`，避免上传时重复生成接口。
+    /// 目前只用于界面提示，保留完整信息便于后续按需上传。
+    #[allow(dead_code)]
+    pub alt_paths: Vec<String>,
+    /// 路径写成了常量引用（`ApiPaths.USER`）时记录引用名，
+    /// 等常量表收集齐后再回填到 `path`。
+    pub path_ref: Option<String>,
+    /// 类级 `@RequestMapping` 基路径，常量回填时用它拼出完整路径。
+    pub base_path: String,
     pub summary: String,
     pub description: String,
     pub params: Vec<Param>,
     pub returns: String,
+    /// Javadoc `@return` 的文字说明，和 `returns`（类型）分开存。
+    pub returns_doc: String,
+    /// `@Deprecated` 或 Javadoc `@deprecated`，上传时可标记为废弃。
+    pub deprecated: bool,
+    /// 类或方法上带忽略标记（`@ApiIgnore` / `@Hidden`）。
+    pub ignored: bool,
     pub class_name: String,
     pub package: String,
     pub file: String,
     /// 0 基行号，跳转时直接交给 host。
     pub line: u32,
     pub column: u32,
+    /// 手动接口的调试草稿，只在上传转换时携带，不影响源码扫描结果。
+    pub manual_draft: Option<crate::debug::Draft>,
+}
+
+/// 手工接口：官方允许在树里手工添加接口，这里用同样的方式保存到插件存储。
+#[derive(Clone, Debug)]
+pub struct ManualApi {
+    /// 稳定 id，目录和接口都靠它挂父子关系。
+    pub id: String,
+    /// `0` 表示根目录，其余是父目录 id。
+    pub parent: String,
+    /// 目录节点不参与调试和上传，只用于组织手工接口。
+    pub folder: bool,
+    /// 同一目录下按该值排序，新建接口排在末尾。
+    pub sort: u64,
+    pub name: String,
+    pub method: String,
+    pub path: String,
+    pub description: String,
+}
+
+/// 手工接口在树中的类名标记，用来把它和扫描出来的接口区分开。
+pub const MANUAL_CLASS: &str = "(手工接口)";
+
+impl ManualApi {
+    pub fn is_api(&self) -> bool {
+        !self.folder
+    }
+
+    /// 手工接口没有源码位置，定位信息填 0，跳源码时会被跳过。
+    pub fn to_api(&self) -> Api {
+        Api {
+            name: self.name.clone(),
+            method: self.method.clone(),
+            path: self.path.clone(),
+            alt_paths: Vec::new(),
+            path_ref: None,
+            base_path: String::new(),
+            summary: self.name.clone(),
+            description: self.description.clone(),
+            params: Vec::new(),
+            returns: String::new(),
+            returns_doc: String::new(),
+            deprecated: false,
+            ignored: false,
+            class_name: MANUAL_CLASS.into(),
+            package: MANUAL_CLASS.into(),
+            file: String::new(),
+            line: 0,
+            column: 0,
+            manual_draft: None,
+        }
+    }
+
 }
 
 impl Api {
@@ -59,6 +133,10 @@ pub struct Field {
     pub name: String,
     pub ty: String,
     pub doc: String,
+    /// `@NotNull` / `@NotBlank` / `@Schema(requiredMode = REQUIRED)`。
+    pub required: bool,
+    /// `@Deprecated` 字段不进入示例请求体。
+    pub deprecated: bool,
 }
 
 impl Field {
@@ -77,20 +155,70 @@ impl Field {
 #[derive(Clone, Debug, Default)]
 pub struct ClassInfo {
     pub name: String,
+    pub package: String,
     pub doc: String,
     pub fields: Vec<Field>,
     /// 直接父类名，用来补全分页基类里的字段。
     pub parent: Option<String>,
+    /// Controller 实现接口时需要保留 implements 的接口名，字段继承仍只看 parent。
+    pub interfaces: Vec<String>,
+    pub base_path: String,
+    pub methods: Vec<Api>,
+    pub method_names: HashSet<String>,
+    pub controller: bool,
+    pub is_interface: bool,
+    /// 类级忽略标记，继承到方法上。
+    #[allow(dead_code)]
+    pub ignored: bool,
 }
 
 /// 扫描一个文件，返回其中的接口与类字段信息。
 pub fn scan_text(file: &str, text: &str) -> (Vec<Api>, Vec<ClassInfo>) {
+    scan_text_with(file, text, &HashMap::new())
+}
+
+/// 带常量表的扫描：增量扫描时复用已收集的路径常量。
+pub fn scan_text_with(
+    file: &str,
+    text: &str,
+    constants: &HashMap<String, String>,
+) -> (Vec<Api>, Vec<ClassInfo>) {
+    let mappings = custom_mappings();
     let src = Src::new(text);
     let package = src.package_name();
     let mut apis = Vec::new();
     let mut classes = Vec::new();
-    src.walk_top(&package, file, &mut apis, &mut classes);
+    src.walk_top(&package, file, constants, &mappings, &mut apis, &mut classes);
     (apis, classes)
+}
+
+/// 每行 `自定义注解=Spring注解`；只接受已知 Spring 映射，避免误把无关注解当路由。
+fn custom_mappings() -> HashMap<String, String> {
+    let mut result = HashMap::new();
+    for line in host::setting_string("annotationMappings").unwrap_or_default().lines() {
+        let Some((source, target)) = line.split_once('=') else { continue };
+        let source = source.trim().trim_start_matches('@');
+        let target = target.trim().trim_start_matches('@').rsplit('.').next().unwrap_or("");
+        if !source.is_empty() && (is_mapping_annotation(target) || matches!(target, "Controller" | "RestController")) {
+            result.insert(source.rsplit('.').next().unwrap_or(source).to_string(), target.to_string());
+        }
+    }
+    result
+}
+
+fn mapped_annotations(anns: &[Ann], mappings: &HashMap<String, String>) -> Vec<Ann> {
+    anns.iter().map(|ann| Ann {
+        name: mappings.get(&ann.name).cloned().unwrap_or_else(|| ann.name.clone()),
+        args: ann.args.clone(),
+        start: ann.start,
+    }).collect()
+}
+
+/// 路径常量表：`类名.常量名` → 字符串字面量。
+/// 官方插件支持 `@GetMapping(ApiPaths.USER)`，不解析常量就会把这类接口丢掉。
+pub fn scan_constants(text: &str) -> HashMap<String, String> {
+    let src = Src::new(text);
+    src.constants()
 }
 
 struct Ann {
@@ -278,6 +406,86 @@ impl Src {
         String::new()
     }
 
+    /// 收集 `static final String 名 = "值"` 形式的常量。
+    /// 只取字符串字面量，键为 `类名.常量名` 和 `常量名`，够覆盖
+    /// `@GetMapping(ApiPaths.USER)` 这种引用。
+    fn constants(&self) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        let mut i = 0;
+        let mut class_name = String::new();
+        while i < self.m.len() {
+            i = self.skip_ws(i);
+            if i >= self.m.len() {
+                break;
+            }
+            if self.m[i] == '@' {
+                i = self.annotation_at(i).map(|(_, _, e)| e).unwrap_or(i + 1);
+                continue;
+            }
+            let Some((w, j)) = self.word_at(i) else {
+                i += 1;
+                continue;
+            };
+            if matches!(w.as_str(), "class" | "interface" | "enum" | "record") {
+                class_name = self.ident_at(self.skip_ws(j)).map(|(n, _)| n).unwrap_or_default();
+                i = j;
+                continue;
+            }
+            if w == "String" {
+                let mut k = self.skip_ws(j);
+                let mut name = String::new();
+                while k < self.m.len() {
+                    let Some((id, next)) = self.ident_at(k) else { break };
+                    if id == "=" {
+                        if let Some(v) = self.string_at(self.skip_ws(next)) {
+                            if !name.is_empty() {
+                                if !class_name.is_empty() {
+                                    out.insert(format!("{class_name}.{name}"), v.clone());
+                                }
+                                out.insert(name.clone(), v);
+                            }
+                        }
+                        k = next;
+                        break;
+                    }
+                    name = id;
+                    k = self.skip_ws(next);
+                }
+                i = k;
+                continue;
+            }
+            i = j;
+        }
+        out
+    }
+
+    /// 位置 i 处（应是字符串字面量的左引号）的字符串内容。
+    fn string_at(&self, i: usize) -> Option<String> {
+        if self.m.get(i) != Some(&'"') {
+            return None;
+        }
+        let mut out = String::new();
+        let mut j = i + 1;
+        while j < self.c.len() {
+            let ch = self.c[j];
+            if ch == '\\' {
+                out.push(ch);
+                j += 1;
+                if j < self.c.len() {
+                    out.push(self.c[j]);
+                    j += 1;
+                }
+                continue;
+            }
+            if ch == '"' {
+                return Some(out);
+            }
+            out.push(ch);
+            j += 1;
+        }
+        None
+    }
+
     /// 类名之后、类体之前如果跟着 `extends Xxx`，返回 Xxx（去掉泛型）。
     fn parent_of(&self, from: usize) -> Option<String> {
         let mut j = from;
@@ -309,6 +517,19 @@ impl Src {
             }
         }
         None
+    }
+
+    /// 仅取声明头部的 implements / 接口 extends，避免把方法体里的标识符当父接口。
+    fn interfaces_of(&self, from: usize, is_interface: bool) -> Vec<String> {
+        let Some(brace) = self.find("{", from) else { return Vec::new() };
+        let head = self.text(from, brace);
+        let marker = if is_interface { "extends" } else { "implements" };
+        let Some((_, tail)) = head.split_once(marker) else { return Vec::new() };
+        split_top(tail, ',')
+            .into_iter()
+            .map(|part| part.split('<').next().unwrap_or("").trim().to_string())
+            .filter(|part| !part.is_empty())
+            .collect()
     }
 
     /// 解析 `@Foo(...)`，返回注解名（去掉包名）、参数文本和结束位置。
@@ -356,7 +577,15 @@ impl Src {
         clean_doc(&raw)
     }
 
-    fn walk_top(&self, package: &str, file: &str, apis: &mut Vec<Api>, classes: &mut Vec<ClassInfo>) {
+    fn walk_top(
+        &self,
+        package: &str,
+        file: &str,
+        constants: &HashMap<String, String>,
+        mappings: &HashMap<String, String>,
+        apis: &mut Vec<Api>,
+        classes: &mut Vec<ClassInfo>,
+    ) {
         let mut i = 0;
         let mut pending: Vec<Ann> = Vec::new();
         while i < self.m.len() {
@@ -380,11 +609,38 @@ impl Src {
                     if let Some(brace) = self.find("{", j) {
                         if let Some(close) = self.match_close(brace) {
                             let doc = self.doc_before(pending.first().map(|a| a.start).unwrap_or(i));
-                            let parent = self.parent_of(j);
-                            let info = ClassInfo { name: name.clone(), doc: doc.clone(), fields: Vec::new(), parent };
+                            let parent = if w == "interface" { None } else { self.parent_of(j) };
+                            let interfaces = self.interfaces_of(j, w == "interface");
+                            let info = ClassInfo {
+                                name: name.clone(),
+                                package: package.to_string(),
+                                doc: doc.clone(),
+                                fields: Vec::new(),
+                                parent,
+                                interfaces,
+                                base_path: String::new(),
+                                methods: Vec::new(),
+                                method_names: HashSet::new(),
+                                controller: false,
+                                is_interface: w == "interface",
+                                ignored: has_ignore_annotation(&pending),
+                            };
                             classes.push(info);
                             let is_enum = w == "enum";
-                            self.walk_class(package, file, &name, doc, &pending, brace, close, is_enum, apis, classes);
+                            self.walk_class(
+                                package,
+                                file,
+                                constants,
+                                mappings,
+                                &name,
+                                doc,
+                                &pending,
+                                brace,
+                                close,
+                                is_enum,
+                                apis,
+                                classes,
+                            );
                             i = close + 1;
                             pending.clear();
                             continue;
@@ -418,6 +674,8 @@ impl Src {
         &self,
         package: &str,
         file: &str,
+        constants: &HashMap<String, String>,
+        mappings: &HashMap<String, String>,
         class_name: &str,
         class_doc: String,
         class_anns: &[Ann],
@@ -427,8 +685,12 @@ impl Src {
         apis: &mut Vec<Api>,
         classes: &mut Vec<ClassInfo>,
     ) {
-        let is_controller = class_anns.iter().any(|a| matches!(a.name.as_str(), "RestController" | "Controller"));
-        let base_path = class_anns
+        let is_controller = class_anns.iter().any(|a| matches!(a.name.as_str(), "RestController" | "Controller"))
+            || class_anns.iter().any(|a| mappings.get(&a.name).is_some_and(|name| matches!(name.as_str(), "RestController" | "Controller")));
+        // 类级忽略标记（`@ApiIgnore` / `@Hidden`）要作用到整个类的接口
+        let class_ignored = has_ignore_annotation(class_anns);
+        let class_mapped = mapped_annotations(class_anns, mappings);
+        let base_path = class_mapped
             .iter()
             .find(|a| a.name == "RequestMapping")
             .map(|a| mapping_path(a))
@@ -462,15 +724,25 @@ impl Src {
                             let doc = self.doc_before(pending.first().map(|a| a.start).unwrap_or(i));
                             classes.push(ClassInfo {
                                 name: full.clone(),
+                                package: package.to_string(),
                                 doc: doc.clone(),
                                 fields: Vec::new(),
                                 // 内部类也可能继承基类，按真实 extends 记录，别把外层类当父类
-                                parent: self.parent_of(j),
+                                parent: if w == "interface" { None } else { self.parent_of(j) },
+                                interfaces: self.interfaces_of(j, w == "interface"),
+                                base_path: String::new(),
+                                methods: Vec::new(),
+                                method_names: HashSet::new(),
+                                controller: false,
+                                is_interface: w == "interface",
+                                ignored: has_ignore_annotation(&pending),
                             });
                             // 递归进去，多层嵌套和嵌套里的继承都能拿到
                             self.walk_class(
                                 package,
                                 file,
+                                constants,
+                                mappings,
                                 &full,
                                 doc,
                                 &pending,
@@ -549,30 +821,67 @@ impl Src {
                 k
             });
 
-            if is_controller && !method_name.is_empty() {
-                if let Some((http, sub_path)) = mapping_of(&pending) {
+            if !method_name.is_empty() {
+                if let Some(info) = classes.iter_mut().find(|c| c.name == class_name) {
+                    info.method_names.insert(method_name.clone());
+                }
+                let mapped = mapped_annotations(&pending, mappings);
+                if let Some((http, _sub_path)) = mapping_of(&mapped) {
                     let doc = self.doc_before(pending.first().map(|a| a.start).unwrap_or(i));
                     let (line, column) = self.line_col(pending.first().map(|a| a.start).unwrap_or(i));
                     let return_type = self.return_type(i, name_start);
-                    let params = self.params_text(p + 1, close);
-                    let mut full = join_path(&base_path, &sub_path);
-                    if full.is_empty() {
-                        full = "/".into();
+                    let mut params = self.params_text(p + 1, close);
+                    apply_param_docs(&doc, &mut params);
+                    // Swagger 的 `@ApiOperation` 优先于 Javadoc 首行；
+                    // 两者都没有时保持方法名。
+                    let swagger_summary = annotation_value(&pending, "ApiOperation", &["value", "notes"]);
+                    let swagger_desc = annotation_value(&pending, "ApiOperation", &["notes"]);
+                    let (paths, path_ref) = mapping_paths(&mapped, &constants);
+                    // 一个方法声明多个路径时，按官方插件的做法展开成多个接口，
+                    // 第一个保留主路径，其余进入 alt_paths 供 UI 展示。
+                    let mut expanded: Vec<String> = paths
+                        .into_iter()
+                        .map(|sub| {
+                            let mut full = join_path(&base_path, &sub);
+                            if full.is_empty() {
+                                full = "/".into();
+                            }
+                            full
+                        })
+                        .collect();
+                    if expanded.is_empty() {
+                        expanded.push(if base_path.is_empty() { "/".into() } else { join_path(&base_path, "") });
                     }
-                    apis.push(Api {
+                    let primary = expanded.remove(0);
+                    let deprecated = is_deprecated(&pending, &doc);
+                    let ignored = class_ignored || has_ignore_annotation(&pending);
+                    let api = Api {
                         name: method_name.clone(),
                         method: http,
-                        path: full,
-                        summary: doc_summary(&doc),
-                        description: doc,
+                        path: primary,
+                        alt_paths: expanded,
+                        path_ref,
+                        base_path: base_path.clone(),
+                        summary: if swagger_summary.is_empty() { doc_summary(&doc) } else { swagger_summary },
+                        description: if swagger_desc.is_empty() { doc_body(&doc) } else { swagger_desc },
                         params,
                         returns: return_type,
+                        returns_doc: doc_tag(&doc, "return"),
+                        deprecated,
+                        ignored,
                         class_name: class_name.into(),
                         package: package.into(),
                         file: file.into(),
                         line,
                         column,
-                    });
+                        manual_draft: None,
+                    };
+                    if let Some(info) = classes.iter_mut().find(|c| c.name == class_name) {
+                        info.methods.push(api.clone());
+                    }
+                    if is_controller {
+                        apis.push(api);
+                    }
                 }
             }
 
@@ -587,8 +896,10 @@ impl Src {
         // 记录字段，供生成请求/响应示例用
         if !is_enum {
             if let Some(info) = classes.iter_mut().find(|c| c.name == class_name && c.doc == class_doc) {
-            info.fields = self.class_fields(body_start, body_end);
-        }
+                info.fields = self.class_fields(body_start, body_end);
+                info.base_path = base_path;
+                info.controller = is_controller;
+            }
         }
     }
 
@@ -651,12 +962,13 @@ impl Src {
     fn params_text(&self, start: usize, end: usize) -> Vec<Param> {
         let text = self.text(start, end);
         let mut out = Vec::new();
-        for raw in split_top(&text, ',') {
+        for (order, raw) in split_top(&text, ',').into_iter().enumerate() {
             let raw = raw.trim();
             if raw.is_empty() {
                 continue;
             }
-            if let Some(p) = parse_param(raw) {
+            if let Some(mut p) = parse_param(raw) {
+                p.order = order;
                 out.push(p);
             }
         }
@@ -739,6 +1051,158 @@ fn mapping_of(anns: &[Ann]) -> Option<(String, String)> {
         return Some((m.into(), mapping_path(a)));
     }
     None
+}
+
+/// 方法上声明的全部路径。`@GetMapping({"a", "b"})` 与
+/// `@RequestMapping(path = {"/a", "/b"})` 都要展开，否则会漏掉接口。
+/// 路径写成常量引用（`ApiPaths.USER`）时，用常量表还原；
+/// 常量表里还没有时把引用名带出去，等扫描完再回填。
+fn mapping_paths(anns: &[Ann], constants: &HashMap<String, String>) -> (Vec<String>, Option<String>) {
+    for a in anns {
+        let matched = is_mapping_annotation(&a.name);
+        if !matched {
+            continue;
+        }
+        let Some(args) = &a.args else { return (vec![String::new()], None) };
+        let selected = ["value", "path"].iter().find_map(|key| annotation_strings(args, key));
+        let (paths, unresolved) = match selected {
+            Some(list) => (list, None),
+            // 没有字面量时可能是常量引用，用常量表查
+            None => {
+                let refs = identifier_refs(args);
+                let resolved: Vec<String> = refs
+                    .iter()
+                    .filter_map(|r| constants.get(r).cloned())
+                    .collect();
+                if resolved.is_empty() {
+                    // 全部都没解析出来：记下第一个引用，扫描完再回填
+                    let pending = refs.first().cloned();
+                    (Vec::new(), pending)
+                } else {
+                    (resolved, None)
+                }
+            }
+        };
+        if paths.is_empty() {
+            let refs = identifier_refs(args);
+            if let Some(first) = refs.first().and_then(|r| constants.get(r)) {
+                return (vec![first.clone()], None);
+            }
+            return (vec![String::new()], unresolved.or_else(|| refs.first().cloned()));
+        }
+        return (paths, unresolved);
+    }
+    (Vec::new(), None)
+}
+
+/// Spring 映射注解与 Swagger 的映射注解都算路径声明。
+fn is_mapping_annotation(name: &str) -> bool {
+    matches!(
+        name,
+        "GetMapping" | "PostMapping" | "PutMapping" | "DeleteMapping" | "PatchMapping" | "RequestMapping"
+    )
+}
+
+/// 取出注解参数里的标识符引用，用于查常量表。
+fn identifier_refs(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in args.chars() {
+        if is_ident_part(ch) || ch == '.' {
+            cur.push(ch);
+            continue;
+        }
+        if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// 取注解里 `key = "..."` 或 `key = {"...", "..."}` 的字符串列表。
+/// 只认顶层赋值，避免把 `defaultValue = "x"` 里的字符串当成路径。
+fn annotation_strings(args: &str, key: &str) -> Option<Vec<String>> {
+    let mut from = 0;
+    while let Some(pos) = args[from..].find(key) {
+        let at = from + pos;
+        let before_ok = at == 0 || !is_ident_part(args[..at].chars().next_back()?);
+        let after = &args[at + key.len()..];
+        let after_trim = after.trim_start();
+        if before_ok && after_trim.starts_with('=') {
+            let tail = &after_trim[1..];
+            let values = string_literals(tail);
+            if !values.is_empty() {
+                return Some(values);
+            }
+        }
+        from = at + key.len();
+    }
+    None
+}
+
+/// `@ApiIgnore` / `@Hidden` / `@JsonIgnore` 表示不对外暴露。
+fn has_ignore_annotation(anns: &[Ann]) -> bool {
+    anns.iter().any(|a| matches!(a.name.as_str(), "ApiIgnore" | "Hidden" | "JsonIgnore"))
+}
+
+/// 方法或 Javadoc 声明了废弃。
+fn is_deprecated(anns: &[Ann], doc: &str) -> bool {
+    anns.iter().any(|a| a.name == "Deprecated") || doc.lines().any(|l| l.trim_start().starts_with("@deprecated"))
+}
+
+/// Javadoc 正文：去掉标签行，保留多行说明。
+fn doc_body(doc: &str) -> String {
+    doc.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('@'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 取 Javadoc 单个标签的说明，例如 `@return`、`@author`。
+fn doc_tag(doc: &str, tag: &str) -> String {
+    let prefix = format!("@{tag}");
+    doc.lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix(&prefix))
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 取某个注解的字符串参数；`keys` 按优先级尝试。
+fn annotation_value(anns: &[Ann], annotation: &str, keys: &[&str]) -> String {
+    let Some(a) = anns.iter().find(|a| a.name == annotation) else { return String::new() };
+    let Some(args) = &a.args else { return String::new() };
+    for key in keys {
+        if let Some(v) = annotation_strings(args, key).and_then(|l| l.into_iter().next()) {
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    // 位置参数：`@ApiOperation("说明")`
+    string_literals(args).into_iter().next().unwrap_or_default()
+}
+
+/// 把 `@param name 说明` 填回参数描述，比只显示类型更接近官方插件的文档效果。
+fn apply_param_docs(doc: &str, params: &mut [Param]) {
+    for line in doc.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("@param") else { continue };
+        let mut parts = rest.trim().splitn(2, char::is_whitespace);
+        let Some(name) = parts.next().filter(|n| !n.is_empty()) else { continue };
+        let text = parts.next().unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(p) = params.iter_mut().find(|p| p.name == name) {
+            p.description = text.to_string();
+        }
+    }
 }
 
 fn request_method(a: &Ann) -> &'static str {
@@ -879,12 +1343,17 @@ fn parse_param(raw: &str) -> Option<Param> {
             }
             "RequestHeader" => kind = ParamKind::Header,
             "CookieValue" => kind = ParamKind::Cookie,
-            "RequestPart" | "ModelAttribute" => kind = ParamKind::Form,
+            "RequestPart" => kind = ParamKind::Part,
+            "ModelAttribute" => kind = ParamKind::Form,
             _ => {}
         }
         if let Some(a) = &args {
             if a.contains("required = false") || a.contains("required=false") {
                 required = false;
+            }
+            // Swagger 的 `@ApiParam(value = "说明")` 是官方插件会带上的描述。
+            if description.is_empty() {
+                description = annotation_doc(a);
             }
             explicit_name = annotation_name(a).or(explicit_name);
         }
@@ -922,7 +1391,7 @@ fn parse_param(raw: &str) -> Option<Param> {
     if kind == ParamKind::Body {
         description = ty.trim().to_string();
     }
-    Some(Param { name, ty: ty.trim().to_string(), kind, required, description })
+    Some(Param { name, ty: ty.trim().to_string(), kind, required, description, order: 0 })
 }
 
 fn is_framework_type(ty: &str) -> bool {
@@ -982,8 +1451,39 @@ fn annotation_name(args: &str) -> Option<String> {
     })
 }
 
+/// 取 `@RequestParam(description = "…")` / `@ApiParam(value = "…")` 的说明文字。
+/// 只在显式 key 后取值，避免把 `defaultValue` 当成描述。
+fn annotation_doc(args: &str) -> String {
+    for key in ["description", "value", "name"] {
+        let mut from = 0;
+        while let Some(pos) = args[from..].find(key) {
+            let at = from + pos;
+            let Some(prev) = args[..at].chars().next_back() else { break };
+            if is_ident_part(prev) {
+                from = at + key.len();
+                continue;
+            }
+            let after = &args[at + key.len()..];
+            let after_trim = after.trim_start();
+            if !after_trim.starts_with('=') {
+                from = at + key.len();
+                continue;
+            }
+            let tail = &after_trim[1..];
+            if let Some(s) = string_literals(tail).into_iter().next() {
+                return s;
+            }
+            from = at + key.len();
+        }
+    }
+    String::new()
+}
+
 fn parse_field(decl: &str, doc: &str) -> Option<Field> {
     let mut t = decl.trim();
+    let mut required = false;
+    let mut deprecated = false;
+    let mut description = String::new();
     // 跳过注解
     loop {
         t = t.trim_start();
@@ -992,6 +1492,7 @@ fn parse_field(decl: &str, doc: &str) -> Option<Field> {
         }
         let after = &t[1..];
         let n = after.find(|c: char| !is_ident_part(c) && c != '.').unwrap_or(after.len());
+        let ann = after[..n].rsplit('.').next().unwrap_or("");
         t = &after[n..];
         t = t.trim_start();
         if t.starts_with('(') {
@@ -1008,37 +1509,47 @@ fn parse_field(decl: &str, doc: &str) -> Option<Field> {
                     }
                 }
             }
+            let args = &t[1..end.saturating_sub(1)];
+            if args.contains("required = true") || args.contains("required=true") || args.contains("REQUIRED") {
+                required = true;
+            }
+            // `@Schema(description = "…")` / `@ApiModelProperty(value = "…")`
+            if description.is_empty() {
+                description = annotation_doc(args);
+            }
             t = &t[end..];
         }
+        if matches!(ann, "NotNull" | "NotBlank" | "NotEmpty") {
+            required = true;
+        }
+        if ann == "Deprecated" {
+            deprecated = true;
+        }
     }
-    let mut parts = t.split_whitespace();
+    let parts = t.split_whitespace();
     // Lombok 构造注入的依赖几乎都写成 `private final XxxService`，
     // 当成 DTO 字段会把接口示例撑成一堆无关的 service。
     if parts.clone().any(|p| p == "final") {
         return None;
     }
-    let mut ty = String::new();
-    let mut name = String::new();
-    for p in parts.by_ref() {
-        if matches!(p, "public" | "private" | "protected" | "static" | "final" | "transient" | "volatile") {
-            continue;
-        }
-        ty = p.to_string();
-        break;
-    }
-    for p in parts {
-        if p.starts_with('=') {
-            break;
-        }
-        name = p.trim_end_matches(';').to_string();
-        if !name.is_empty() {
-            break;
-        }
-    }
+    // 字段声明可能是 `List<String> tags`、`String[] tags` 或 `String tags = "x"`。
+    // 从末尾回推变量名，再取它前面的整段作为类型，能保留泛型和数组后缀。
+    let decl = t.split('=').next().unwrap_or(t).trim();
+    let end = decl.trim_end().len();
+    let head = decl[..end].trim_end();
+    let name_start = head
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !is_ident_part(*c))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let name = head[name_start..].trim().to_string();
+    let ty = head[..name_start].trim().to_string();
     if ty.is_empty() || name.is_empty() || name.contains('(') {
         return None;
     }
-    Some(Field { name, ty, doc: doc_summary(doc) })
+    let doc = if description.is_empty() { doc_summary(doc) } else { description };
+    Some(Field { name, ty, doc, required, deprecated })
 }
 
 /// 扫描整个项目（Java 源文件），返回接口和 DTO 字段表。
@@ -1055,8 +1566,12 @@ pub struct ScanOutcome {
 
 /// 类级注解；`\b` 保证不会误伤 `@ControllerAdvice`。
 fn controller_query() -> TextQuery {
+    let mut names = vec!["RestController".to_string(), "Controller".to_string()];
+    names.extend(custom_mappings().into_iter().filter_map(|(source, target)| {
+        matches!(target.as_str(), "RestController" | "Controller").then_some(source)
+    }));
     TextQuery {
-        pattern: r"@(RestController|Controller)\b".into(),
+        pattern: format!(r"@(?:{})\b", names.join("|")),
         regex: true,
         case_sensitive: true,
         include: vec!["*.java".into()],
@@ -1068,7 +1583,7 @@ fn controller_query() -> TextQuery {
 /// 只匹配简单类名：`FirewallForms.Query` 的声明行写的是 `class Query`。
 fn class_query(names: &[String]) -> TextQuery {
     TextQuery {
-        pattern: format!(r"\b(?:class|record)\s+({})\b", names.join("|")),
+        pattern: format!(r"\b(?:class|interface|record)\s+({})\b", names.join("|")),
         regex: true,
         case_sensitive: true,
         include: vec!["*.java".into()],
@@ -1091,10 +1606,21 @@ fn body_type_name(api: &Api) -> Option<String> {
 }
 
 /// 扫描给定文件。单独拆出来，便于增量更新复用同一套解析逻辑。
+#[allow(dead_code)]
 pub fn scan_files(
     project: &Project,
     files: &[String],
     task: Option<&Task>,
+) -> (Vec<Api>, HashMap<String, ClassInfo>) {
+    scan_files_with(project, files, task, &HashMap::new())
+}
+
+/// 带常量表的批量扫描；常量类不在 Controller 文件里时也能展开路径。
+pub fn scan_files_with(
+    project: &Project,
+    files: &[String],
+    task: Option<&Task>,
+    constants: &HashMap<String, String>,
 ) -> (Vec<Api>, HashMap<String, ClassInfo>) {
     let mut apis = Vec::new();
     let mut classes = HashMap::new();
@@ -1108,7 +1634,7 @@ pub fn scan_files(
         }
         // 单个文件读失败（编码、权限）不影响整体扫描
         let Ok(text) = project.read_file(&f) else { continue };
-        let (a, c) = scan_text(&f, &text);
+        let (a, c) = scan_text_with(&f, &text, constants);
         apis.extend(a);
         for info in c {
             classes.insert(info.name.clone(), info);
@@ -1142,6 +1668,9 @@ fn resolve_classes(
             if let Some(parent) = &info.parent {
                 push(parent);
             }
+            for interface in &info.interfaces {
+                push(interface);
+            }
         }
         if wanted.is_empty() {
             break;
@@ -1164,6 +1693,33 @@ fn resolve_classes(
         }
     }
     Ok(())
+}
+
+/// 从接口继承注解与参数描述；控制器本身覆写的方法优先，避免产生两份路由。
+fn inherit_interface_apis(apis: &mut Vec<Api>, classes: &HashMap<String, ClassInfo>) {
+    let controllers: Vec<&ClassInfo> = classes.values().filter(|info| info.controller && !info.is_interface).collect();
+    for controller in controllers {
+        let mut seen_interfaces = HashSet::new();
+        let mut inherited_names = controller.method_names.clone();
+        let mut pending: Vec<String> = controller.interfaces.clone();
+        while let Some(name) = pending.pop() {
+            let Some(parent) = classes.get(simple_name(&name)).filter(|info| info.package == controller.package)
+                .or_else(|| find_class(classes, &name)) else { continue };
+            if !parent.is_interface || !seen_interfaces.insert(parent.name.clone()) { continue }
+            pending.extend(parent.interfaces.iter().cloned());
+            for method in &parent.methods {
+                if method.ignored || !inherited_names.insert(method.name.clone()) { continue }
+                let mut inherited = method.clone();
+                // 父接口方法路径按 Controller 的类级路径拼接，导航仍指向真实声明处。
+                inherited.path = join_path(&controller.base_path, &method.path);
+                inherited.alt_paths = method.alt_paths.iter().map(|path| join_path(&controller.base_path, path)).collect();
+                inherited.base_path = join_path(&controller.base_path, &method.base_path);
+                inherited.class_name = controller.name.clone();
+                inherited.package = controller.package.clone();
+                apis.push(inherited);
+            }
+        }
+    }
 }
 
 /// 扫描整个项目，返回接口和 DTO 字段表。
@@ -1194,13 +1750,65 @@ pub fn scan_project(project: &Project, max_files: usize) -> Result<ScanOutcome, 
     let truncated = files.len() > max_files;
     files.truncate(max_files);
 
-    let (mut apis, mut classes) = scan_files(project, &files, Some(&task));
+    // 路径常量常单独放在 ApiPaths 之类的小文件里，先把项目内的常量收齐，
+    // 否则 `@GetMapping(ApiPaths.USER)` 会退化成空路径。
+    let constants = collect_constants(project, &files, &task);
+    let (mut apis, mut classes) = scan_files_with(project, &files, Some(&task), &constants);
     limit_hit |= truncated;
+    // 扫描时还没找到的常量引用，这里用完整常量表再补一次
+    for api in &mut apis {
+        if let Some(r) = &api.path_ref {
+            if let Some(value) = constants.get(r) {
+                // 类上的 `@RequestMapping("/api")` 前缀已经在解析时拼好，
+                // 这里只补方法路径，不能把基路径覆盖掉。
+                api.path = join_path(&api.base_path, value);
+            }
+        }
+    }
     task.report(0, None, Some("正在解析请求体字段…"));
     resolve_classes(project, &apis, &mut classes, &mut limit_hit)?;
+    inherit_interface_apis(&mut apis, &classes);
 
+    // `@ApiIgnore` / `@Hidden` 的接口不上树，也不参与上传
+    apis.retain(|a| !a.ignored);
+    // 同一方法多路径展开后，和别处声明的同方法同路径合并，避免重复上传
+    let mut seen = HashSet::new();
+    apis.retain(|a| seen.insert(format!("{} {} {}", a.method, a.path, a.class_name)));
     apis.sort_by(|a, b| a.class_name.cmp(&b.class_name).then(a.path.cmp(&b.path)));
     Ok(ScanOutcome { apis, classes, files: files.len(), limit_hit })
+}
+
+/// 收集项目内所有 Java 文件的字符串常量。
+/// 常量类通常不在 Controller 列表里，所以这里单独按文件名找 `*Paths*`、
+/// `*Const*`、`*Constant*`，再补一遍 Controller 文件自身。
+fn collect_constants(project: &Project, controllers: &[String], task: &Task) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut files: Vec<String> = controllers.to_vec();
+    if let Ok(found) = project.search_text(
+        &TextQuery {
+            pattern: r"static\s+final\s+String".into(),
+            regex: true,
+            case_sensitive: true,
+            include: vec!["*.java".into()],
+            ..Default::default()
+        },
+        3_000,
+    ) {
+        for m in found.matches {
+            if !files.contains(&m.location.path) {
+                files.push(m.location.path);
+            }
+        }
+    }
+    for (i, f) in files.iter().enumerate() {
+        if task.is_cancelled() {
+            break;
+        }
+        task.report(i as u32, Some(files.len() as u32), Some("正在收集路径常量…"));
+        let Ok(text) = project.read_file(f) else { continue };
+        out.extend(scan_constants(&text));
+    }
+    out
 }
 
 /// 类名可能在源码里写成 `Query`、也可能被引用成 `FirewallForms.Query`，
@@ -1216,6 +1824,15 @@ fn find_class<'a>(classes: &'a HashMap<String, ClassInfo>, name: &str) -> Option
     })
 }
 
+/// 是否包含父类字段。官方有「出入参是否包含父类属性」开关，
+/// 默认包含，关掉后只取本类声明的字段。
+pub fn include_parent_field() -> bool {
+    !matches!(
+        host::setting_string("paramHasParentField").as_deref().map(str::trim),
+        Some("0") | Some("false") | Some("关闭")
+    )
+}
+
 /// 接口 `@RequestBody` 参数对应的数据字段；类型在项目里找不到时返回空。
 pub fn body_fields<'a>(api: &Api, classes: &'a HashMap<String, ClassInfo>) -> Vec<&'a Field> {
     let Some(body) = api.params.iter().find(|p| p.kind == ParamKind::Body) else { return Vec::new() };
@@ -1228,6 +1845,7 @@ pub fn body_fields<'a>(api: &Api, classes: &'a HashMap<String, ClassInfo>) -> Ve
     let mut seen = std::collections::HashSet::new();
     let mut cur = Some(info);
     // 分页基类常把 pageNum/pageSize 放在父类里，最多向上追三层防止循环继承
+    let with_parent = include_parent_field();
     while let Some(c) = cur {
         if !seen.insert(c.name.as_str()) {
             break;
@@ -1237,7 +1855,103 @@ pub fn body_fields<'a>(api: &Api, classes: &'a HashMap<String, ClassInfo>) -> Ve
                 out.push(f);
             }
         }
-        cur = c.parent.as_ref().and_then(|p| find_class(classes, p));
+        // 不含父类属性时，到本类字段取完就停。
+        let next = c.parent.as_ref().and_then(|p| find_class(classes, p));
+        if !with_parent {
+            break;
+        }
+        cur = next;
     }
     out
+}
+
+/// 递归展开请求体：对象继续取字段，数组取元素类型，最多 4 层。
+/// 返回 `(示例 JSON, 扁平字段列表)`，供上传报文和调试台共用。
+pub fn body_schema(
+    api: &Api,
+    classes: &HashMap<String, ClassInfo>,
+) -> (serde_json::Value, Vec<(String, Field)>) {
+    let Some(body) = api.params.iter().find(|p| p.kind == ParamKind::Body) else {
+        return (serde_json::Value::Object(Default::default()), Vec::new());
+    };
+    let mut flat = Vec::new();
+    let value = expand_type(&body.ty, classes, 0, &mut flat);
+    (value, flat)
+}
+
+/// 展开类型时是否带上父类字段，和「是否包含父类属性」设置保持一致。
+fn expand_type_with(
+    ty: &str,
+    classes: &HashMap<String, ClassInfo>,
+    depth: usize,
+    flat: &mut Vec<(String, Field)>,
+    with_parent: bool,
+) -> serde_json::Value {
+    let t = ty.trim();
+    let lower = t.to_ascii_lowercase();
+    if depth >= 4 {
+        return serde_json::Value::Null;
+    }
+    if lower.contains("string") || lower.contains("char") {
+        return serde_json::Value::String(String::new());
+    }
+    if lower.contains("bool") {
+        return serde_json::Value::Bool(false);
+    }
+    if lower.contains("int")
+        || lower.contains("long")
+        || lower.contains("short")
+        || lower.contains("bigdecimal")
+        || lower.contains("double")
+        || lower.contains("float")
+    {
+        return serde_json::Value::from(0);
+    }
+    if lower.contains("list") || lower.contains("set") || lower.ends_with("[]") {
+        let inner = t
+            .split('<')
+            .nth(1)
+            .and_then(|s| s.split('>').next())
+            .unwrap_or_else(|| t.trim_end_matches("[]"));
+        let item = expand_type_with(inner, classes, depth + 1, flat, with_parent);
+        return serde_json::Value::Array(vec![item]);
+    }
+    let Some(info) = find_class(classes, t) else {
+        return serde_json::Value::Null;
+    };
+    let mut obj = serde_json::Map::new();
+    let mut seen = HashSet::new();
+    let mut cur = Some(info);
+    while let Some(c) = cur {
+        if !seen.insert(c.name.as_str()) {
+            break;
+        }
+        for f in &c.fields {
+            if !f.is_data() || f.deprecated {
+                continue;
+            }
+            if obj.contains_key(&f.name) {
+                continue;
+            }
+            let v = expand_type_with(&f.ty, classes, depth + 1, flat, with_parent);
+            obj.insert(f.name.clone(), v);
+            flat.push((f.name.clone(), f.clone()));
+        }
+        let next = c.parent.as_ref().and_then(|p| find_class(classes, p));
+        if !with_parent {
+            break;
+        }
+        cur = next;
+    }
+    serde_json::Value::Object(obj)
+}
+
+/// 展开一个类型；`depth` 控制递归层数，避免自引用 DTO 无限展开。
+fn expand_type(
+    ty: &str,
+    classes: &HashMap<String, ClassInfo>,
+    depth: usize,
+    flat: &mut Vec<(String, Field)>,
+) -> serde_json::Value {
+    expand_type_with(ty, classes, depth, flat, include_parent_field())
 }
