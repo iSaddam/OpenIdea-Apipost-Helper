@@ -693,7 +693,7 @@ impl Src {
         let base_path = class_mapped
             .iter()
             .find(|a| a.name == "RequestMapping")
-            .map(|a| mapping_path(a))
+            .map(|a| mapping_paths(std::slice::from_ref(a), &constants).0.into_iter().next().unwrap_or_default())
             .unwrap_or_default();
 
         let mut i = body_start + 1;
@@ -1064,35 +1064,79 @@ fn mapping_paths(anns: &[Ann], constants: &HashMap<String, String>) -> (Vec<Stri
             continue;
         }
         let Some(args) = &a.args else { return (vec![String::new()], None) };
-        let selected = ["value", "path"].iter().find_map(|key| annotation_strings(args, key));
-        let (paths, unresolved) = match selected {
-            Some(list) => (list, None),
-            // 没有字面量时可能是常量引用，用常量表查
-            None => {
-                let refs = identifier_refs(args);
-                let resolved: Vec<String> = refs
-                    .iter()
-                    .filter_map(|r| constants.get(r).cloned())
-                    .collect();
-                if resolved.is_empty() {
-                    // 全部都没解析出来：记下第一个引用，扫描完再回填
-                    let pending = refs.first().cloned();
-                    (Vec::new(), pending)
-                } else {
-                    (resolved, None)
+        // 显式 value/path 优先；位置参数（如 @PostMapping("/queryForPage")）也不能漏。
+        let mut explicit: Option<String> = None;
+        let mut positional: Vec<String> = Vec::new();
+        for part in split_top(args, ',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            match named_arg(part) {
+                Some(("value", value)) => {
+                    explicit = Some(value.to_string());
+                    break;
                 }
+                Some(("path", value)) => {
+                    if explicit.is_none() {
+                        explicit = Some(value.to_string());
+                    }
+                }
+                Some(_) => {}
+                None => positional.push(part.to_string()),
             }
-        };
-        if paths.is_empty() {
-            let refs = identifier_refs(args);
-            if let Some(first) = refs.first().and_then(|r| constants.get(r)) {
-                return (vec![first.clone()], None);
-            }
-            return (vec![String::new()], unresolved.or_else(|| refs.first().cloned()));
         }
-        return (paths, unresolved);
+        for target in explicit.iter().chain(positional.iter()) {
+            let (paths, pending) = mapping_expr_paths(target, constants);
+            if !paths.is_empty() || pending.is_some() {
+                return (paths, pending);
+            }
+        }
+        return (vec![String::new()], None);
     }
     (Vec::new(), None)
+}
+
+/// 注解参数形如 `name = value` 时拆出属性名；位置参数字符串里带 `=` 不算属性赋值。
+fn named_arg(part: &str) -> Option<(&str, &str)> {
+    let (key, value) = part.split_once('=')?;
+    let key = key.trim();
+    if !key.is_empty() && key.chars().all(is_ident_part) {
+        Some((key, value))
+    } else {
+        None
+    }
+}
+
+/// 解析单个注解路径表达式：支持字符串、字符串数组和常量引用。
+fn mapping_expr_paths(target: &str, constants: &HashMap<String, String>) -> (Vec<String>, Option<String>) {
+    let trimmed = target.trim();
+    let inner = trimmed.strip_prefix('{').and_then(|value| value.strip_suffix('}')).unwrap_or(trimmed);
+    let mut paths = Vec::new();
+    let mut pending = None;
+    for item in split_top(inner, ',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let literals = string_literals(item);
+        if !literals.is_empty() {
+            paths.extend(literals);
+            continue;
+        }
+        let refs = identifier_refs(item);
+        let resolved: Vec<String> = refs.iter().filter_map(|r| constants.get(r).cloned()).collect();
+        if !resolved.is_empty() {
+            paths.extend(resolved);
+        } else if pending.is_none() {
+            pending = refs.first().cloned();
+        }
+    }
+    if paths.is_empty() {
+        (vec![String::new()], pending)
+    } else {
+        (paths, None)
+    }
 }
 
 /// Spring 映射注解与 Swagger 的映射注解都算路径声明。
@@ -1125,20 +1169,16 @@ fn identifier_refs(args: &str) -> Vec<String> {
 /// 取注解里 `key = "..."` 或 `key = {"...", "..."}` 的字符串列表。
 /// 只认顶层赋值，避免把 `defaultValue = "x"` 里的字符串当成路径。
 fn annotation_strings(args: &str, key: &str) -> Option<Vec<String>> {
-    let mut from = 0;
-    while let Some(pos) = args[from..].find(key) {
-        let at = from + pos;
-        let before_ok = at == 0 || !is_ident_part(args[..at].chars().next_back()?);
-        let after = &args[at + key.len()..];
-        let after_trim = after.trim_start();
-        if before_ok && after_trim.starts_with('=') {
-            let tail = &after_trim[1..];
-            let values = string_literals(tail);
-            if !values.is_empty() {
-                return Some(values);
-            }
+    for part in split_top(args, ',') {
+        let part = part.trim();
+        let Some((name, value)) = named_arg(part) else { continue };
+        if name != key {
+            continue;
         }
-        from = at + key.len();
+        let values = string_literals(value);
+        if !values.is_empty() {
+            return Some(values);
+        }
     }
     None
 }
@@ -1217,21 +1257,7 @@ fn request_method(a: &Ann) -> &'static str {
 
 /// 取 `value = "..."` / `path = "..."`，没有就用第一个字符串字面量。
 fn mapping_path(a: &Ann) -> String {
-    let Some(args) = &a.args else { return String::new() };
-    let strings = string_literals(args);
-    let lower = args.to_ascii_lowercase();
-    for key in ["value", "path"] {
-        if let Some(pos) = lower.find(key) {
-            let after = &args[pos + key.len()..];
-            if let Some(eq) = after.find('=') {
-                let tail = &after[eq + 1..];
-                if let Some(s) = string_literals(tail).first() {
-                    return s.clone();
-                }
-            }
-        }
-    }
-    strings.into_iter().next().unwrap_or_default()
+    mapping_paths(std::slice::from_ref(a), &HashMap::new()).0.into_iter().next().unwrap_or_default()
 }
 
 fn string_literals(text: &str) -> Vec<String> {
@@ -1773,7 +1799,9 @@ pub fn scan_project(project: &Project, max_files: usize) -> Result<ScanOutcome, 
     apis.retain(|a| !a.ignored);
     // 同一方法多路径展开后，和别处声明的同方法同路径合并，避免重复上传
     let mut seen = HashSet::new();
-    apis.retain(|a| seen.insert(format!("{} {} {}", a.method, a.path, a.class_name)));
+    // 多模块项目里不同模块可能有同包同名 Controller，去重必须带上文件，
+    // 否则其中一个接口会被静默吞掉。
+    apis.retain(|a| seen.insert(format!("{} {} {} {}", a.method, a.path, a.class_name, a.file)));
     apis.sort_by(|a, b| a.class_name.cmp(&b.class_name).then(a.path.cmp(&b.path)));
     Ok(ScanOutcome { apis, classes, files: files.len(), limit_hit })
 }

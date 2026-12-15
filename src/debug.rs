@@ -902,21 +902,48 @@ pub fn debug_envs() -> Vec<(String, String)> {
 
 /// 当前调试环境名称；树工具栏和调试台共用同一份选择。
 pub fn selected_env_name() -> String {
+    let configured = host::setting_string("debugEnv").unwrap_or_default().trim().to_string();
     let stored = host::storage::get(ENV_KEY).ok().flatten().unwrap_or_default();
-    if stored == ENV_DEFAULT_MARKER {
-        return DEFAULT_ENV.into();
+    if stored.is_empty() {
+        return env_or_default(&configured);
     }
-    let name = if stored.trim().is_empty() {
-        host::setting_string("debugEnv").unwrap_or_default()
+    // 新格式带上了选择时的设置页快照：之后在设置页改“当前调试环境”时，
+    // 应以设置页为准，否则旧的“默认环境”标记会永远压住设置项。
+    if let Ok(value) = serde_json::from_str::<Value>(&stored) {
+        if let (Some(env), Some(base)) = (
+            value.get("env").and_then(Value::as_str),
+            value.get("base").and_then(Value::as_str),
+        ) {
+            if base.trim() == configured {
+                return env_or_default(env);
+            }
+            return env_or_default(&configured);
+        }
+    }
+    // 兼容旧版纯字符串存储；旧默认标记不再覆盖设置页里显式配置的环境。
+    if stored == ENV_DEFAULT_MARKER {
+        return env_or_default(&configured);
+    }
+    if !configured.is_empty() && configured != stored {
+        return configured;
+    }
+    env_or_default(&stored)
+}
+
+fn env_or_default(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() || name == ENV_DEFAULT_MARKER {
+        DEFAULT_ENV.into()
     } else {
-        stored
-    };
-    if name.trim().is_empty() { DEFAULT_ENV.into() } else { name }
+        name.to_string()
+    }
 }
 
 pub fn set_selected_env(name: &str) -> Result<(), Error> {
+    let base = host::setting_string("debugEnv").unwrap_or_default().trim().to_string();
     let value = if name == DEFAULT_ENV { ENV_DEFAULT_MARKER } else { name };
-    host::storage::set(ENV_KEY, value)
+    let stored = json!({ "env": value, "base": base }).to_string();
+    host::storage::set(ENV_KEY, &stored)
 }
 
 fn current_env_prefix() -> Option<String> {
@@ -930,7 +957,8 @@ fn current_env_prefix() -> Option<String> {
 fn build_url(api: &Api, draft: &Draft) -> String {
     let mut path = api.path.clone();
     for row in &draft.path {
-        if !row.enabled || row.key.trim().is_empty() {
+        // 空值保留 `{变量}` 占位，和页面地址栏预览保持一致，避免把路径拼出双斜杠。
+        if !row.enabled || row.key.trim().is_empty() || row.value.is_empty() {
             continue;
         }
         path = path.replace(&format!("{{{}}}", row.key), &row.value);

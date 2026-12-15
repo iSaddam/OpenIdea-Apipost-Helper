@@ -66,6 +66,7 @@
     detail: null,
     draft: null,
     response: null,
+    historyCount: 0,
     env: "默认环境",
     envs: [],
     project: "",
@@ -165,6 +166,7 @@
     api.detail = next.api || null;
     api.draft = next.draft || null;
     api.response = next.response || null;
+    api.historyCount = Number(next.historyCount || 0);
     api.env = next.env || "默认环境";
     api.envs = Array.isArray(next.envs) ? next.envs : [];
     api.project = next.project || "";
@@ -477,7 +479,7 @@
         ${iconButton("play", "发送", "send")}
         ${iconButton("cloud", "上传当前接口", "upload")}
         ${iconButton("save", "保存请求", "save-request")}
-        ${iconButton("record", "保存记录", "save-request")}
+        ${iconButton("record", "保存记录", "save-record")}
         ${iconButton("history", `发送历史（${Number(api.historyCount || 0)}）`, "history")}
         <span class="grow"></span>
         ${iconButton("copy", "复制响应", "copy-response")}
@@ -841,11 +843,27 @@
     for (const row of rows) row.enabled = checked;
     sendDraft();
     renderRequestContentRefresh();
+    syncUrlInput();
   }
 
   function renderRequestContentRefresh() {
     const host = document.getElementById("request-content");
     if (host) host.innerHTML = renderRequestContent();
+  }
+
+  // 参数表编辑后同步地址栏预览，避免勾选/改值时 URL 仍停留在旧值。
+  function syncUrlInput() {
+    const input = document.getElementById("url-input");
+    if (input && api.detail && api.draft) input.value = displayUrl();
+  }
+
+  function apiKeyForNode(key) {
+    const nodeKey = key || api.selected;
+    if (!nodeKey) return api.apiKey || "";
+    if (nodeKey === api.selected && api.apiKey) return api.apiKey;
+    const node = api.tree.find((item) => item.key === nodeKey);
+    if (node) return node.apiKey || "";
+    return nodeKey.startsWith("e:") || nodeKey.startsWith("manual:") ? nodeKey : "";
   }
 
   function handleAction(action, target) {
@@ -889,11 +907,15 @@
         post({ op: "openSource", key });
         break;
       case "copy-url":
-        post({ op: "copyUrl", key });
+      case "copy-path": {
+        const apiKey = apiKeyForNode(key);
+        if (!apiKey) {
+          showToast("先选择一个接口", "error");
+          break;
+        }
+        post({ op: action === "copy-url" ? "copyUrl" : "copyPath", key: apiKey });
         break;
-      case "copy-path":
-        post({ op: "copyPath", key });
-        break;
+      }
       case "history":
         post({ op: "history", key: api.apiKey });
         break;
@@ -915,6 +937,10 @@
       case "save-request":
         sendDraft(true);
         post({ op: "saveRequest", key: api.apiKey, draft: api.draft });
+        break;
+      case "save-record":
+        sendDraft(true);
+        post({ op: "saveRecord", key: api.apiKey, draft: api.draft });
         break;
       case "copy-response":
         post({ op: "copyResponse", key: api.apiKey });
@@ -1120,6 +1146,7 @@
       }
     }
     updateLastBlankRow(rowsKey, index);
+    syncUrlInput();
     sendDraft();
   });
 

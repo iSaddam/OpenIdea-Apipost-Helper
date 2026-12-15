@@ -1117,6 +1117,41 @@ impl Main {
                 };
                 self.post_web_payload(view_id, serde_json::json!({"type": "toast", "message": message}))?;
             }
+            "saveRecord" => {
+                let key = request
+                    .get("key")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| self.debug_key.clone())
+                    .ok_or("先选择一个接口")?;
+                // 保存记录必须有真实响应，避免把空响应写成看似成功的记录。
+                let Some((last_key, exchange)) = self.debug.last.clone() else {
+                    self.post_web_payload(view_id, serde_json::json!({
+                        "type": "toast",
+                        "message": "先发送一次请求再保存记录。",
+                    }))?;
+                    return Ok(());
+                };
+                if last_key != key {
+                    self.post_web_payload(view_id, serde_json::json!({
+                        "type": "toast",
+                        "message": "先发送一次请求再保存记录。",
+                    }))?;
+                    return Ok(());
+                }
+                let api = self.find_api(&key).ok_or("接口已失效，刷新后重试")?;
+                let classes = self.cache.as_ref().map(|cached| cached.classes.clone()).unwrap_or_default();
+                let draft = web_view::parse_draft(request.get("draft"))
+                    .unwrap_or_else(|| self.draft_for(&key, &api, &classes));
+                self.debug.remember(&key, draft.clone());
+                self.debug.save_record(&key, &api, &draft, &exchange)?;
+                let project = ctx.project().ok_or("先打开一个项目")?;
+                self.debug.write_records(&project)?;
+                self.post_web_payload(view_id, serde_json::json!({
+                    "type": "toast",
+                    "message": "当前请求和响应已保存到 .apipost/records.json。",
+                }))?;
+            }
             "setEnv" => {
                 let name = request.get("name").and_then(serde_json::Value::as_str).unwrap_or(debug::DEFAULT_ENV);
                 debug::set_selected_env(name)?;
