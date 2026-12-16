@@ -178,3 +178,14 @@ openidea-plugin check .          # 只校验
 - `web/`：自动/手动 APIs 的 HTML、CSS 与交互脚本
 - `src/lib.rs`：命令、视图、endpoints provider
 
+## 许可与第三方声明
+
+本插件以 MIT License 发布，见 [LICENSE](LICENSE)。
+
+发行包中的 `dist/plugin.wasm` 由 OpenIDEA plugin SDK（`openidea-plugin`，tag
+v0.1.59，Apache License 2.0，Copyright 2026 OpenIDEA contributors）编译而来，
+因此同时随包分发 SDK 的许可证全文与署名：
+
+- [COPYING](COPYING)：Apache License 2.0 完整文本，与上游仓库的 `LICENSE` 一致
+- [NOTICE](NOTICE)：SDK 版权、出处与其余编译期依赖的许可说明
+

@@ -1,0 +1,25 @@
+Apipost Helper for OpenIDEA
+Copyright (c) 2026 iSaddam
+
+本插件自身以 MIT License 发布，见 LICENSE。
+
+以下第三方组件随发行包（含 dist/plugin.wasm）一起分发，按其各自许可使用：
+
+OpenIDEA plugin SDK（crate `openidea-plugin` 0.1.0，tag v0.1.59）
+    Copyright 2026 OpenIDEA contributors
+    来源：https://github.com/l0ng-ai/openidea/tree/v0.1.59/sdk/rust/openidea-plugin
+    许可：Apache License, Version 2.0
+
+    SDK 以源码形式参与编译，生成的 Wasm 组件内含其代码；本插件未修改 SDK 源码。
+    Apache License 2.0 完整文本见本发行包中的 COPYING，与上游仓库根目录的
+    LICENSE 文件逐字节一致（SHA-256 cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30）。
+
+    SDK 的 crate 目录没有随附独立的 NOTICE 文件；上游仓库根目录的 NOTICE 面向
+    IDE 本体（含 JetBrains 等署名），不属于本插件分发的 SDK 部分，因此只在此处
+    保留 SDK 的版权与出处署名。
+
+其余编译进 Wasm 的第三方依赖见 Cargo.lock，主要许可：
+    serde / serde_json —— MIT OR Apache-2.0
+    md5 —— Apache-2.0 OR MIT
+    wit-bindgen —— Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+其版权与许可文本见各自 crate 仓库。
