@@ -713,11 +713,55 @@ fn is_sensitive_name(name: &str) -> bool {
         .any(|part| lower.contains(part))
 }
 
+/// 落盘文本里敏感值统一替换成这个占位，和头部、地址栏的写法保持一致。
+const REDACTED: &str = "[已隐藏]";
+
+/// 表单行落盘前的取值：键名敏感的字段只留占位，
+/// 否则 urlencoded / form-data 拼出来的 `password=值` 会绕过只认 JSON 引号形式的脱敏。
+fn persistable_row_value(row: &Row) -> String {
+    if row.file || is_sensitive_name(&row.key) {
+        REDACTED.to_string()
+    } else {
+        row.value.clone()
+    }
+}
+
 fn body_is_sensitive(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     ["\"password\"", "\"token\"", "\"secret\"", "\"authorization\"", "\"api_key\"", "\"apikey\"", "\"access_token\"", "\"refresh_token\""]
         .iter()
         .any(|part| lower.contains(part))
+}
+
+/// 表单体（`password=值`、`password: 值`）逐对隐藏敏感值并保留字段名，
+/// 早期只匹配带引号的 JSON 字段名，urlencoded 和 multipart 的明文会直接落盘。
+/// 按对处理而不是整段替换，用户回看记录时仍能看出当时带了哪些参数。
+fn redact_body_pairs(body: &str) -> Option<String> {
+    if body_is_sensitive(body) {
+        return None;
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while !rest.is_empty() {
+        let (pair, rest_next) = match rest.find(['&', '\n', '\r', ';', ',']) {
+            Some(at) => (&rest[..at], &rest[at..]),
+            None => (rest, ""),
+        };
+        let hidden = pair
+            .split_once('=')
+            .or_else(|| pair.split_once(':'))
+            .filter(|(name, _)| is_sensitive_name(name.trim().trim_matches('"')))
+            .map(|(name, _)| format!("{name}={REDACTED}"));
+        out.push_str(hidden.as_deref().unwrap_or(pair));
+        // 分隔符原样保留，urlencoded 用 `&`、form-data 用换行。
+        let cut = rest_next.len()
+            - rest_next
+                .trim_start_matches(['&', '\n', '\r', ';', ','])
+                .len();
+        out.push_str(&rest_next[..cut]);
+        rest = &rest_next[cut..];
+    }
+    Some(out)
 }
 
 fn redact_request(text: &str) -> String {
@@ -727,7 +771,7 @@ fn redact_request(text: &str) -> String {
         .map(|line| {
             if let Some((name, _)) = line.split_once(':') {
                 if is_sensitive_name(name) {
-                    return format!("{name}: [已隐藏]");
+                    return format!("{name}: {REDACTED}");
                 }
             }
             if let Some((method, url)) = line.split_once(' ') {
@@ -739,12 +783,10 @@ fn redact_request(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    if body_is_sensitive(body) {
-        format!("{safe_head}\n\n[请求体含敏感字段，已隐藏]")
-    } else if body.is_empty() {
-        safe_head
-    } else {
-        format!("{safe_head}\n\n{body}")
+    match redact_body_pairs(body).as_deref() {
+        Some("") => safe_head,
+        Some(redacted) => format!("{safe_head}\n\n{redacted}"),
+        None => format!("{safe_head}\n\n[请求体含敏感字段，已隐藏]"),
     }
 }
 
@@ -754,7 +796,7 @@ fn redact_url(url: &str) -> String {
         .split('&')
         .map(|part| {
             let (key, value) = part.split_once('=').unwrap_or((part, ""));
-            if is_sensitive_name(key) { format!("{key}=[已隐藏]") } else { format!("{key}={value}") }
+            if is_sensitive_name(key) { format!("{key}={REDACTED}") } else { format!("{key}={value}") }
         })
         .collect::<Vec<_>>()
         .join("&");
@@ -1038,13 +1080,20 @@ fn request_headers(draft: &Draft, vars: &HashMap<String, String>) -> Vec<(String
 }
 
 /// 记录里的请求文本：方法、地址、头和体，便于回看当时发了什么。
-pub fn request_text(api: &Api, draft: &Draft) -> String {
+/// `redact` 为真时敏感值只留占位：落盘（记录、历史）必须为真，界面预览为假以免看不到实际要发的值。
+fn request_text_inner(api: &Api, draft: &Draft, redact: bool) -> String {
     let vars = environment();
     let mut out = format!("{} {}\n", api.method, redact_url(&expand(&build_url(api, draft), &vars)));
-    // 保存记录可能写入项目文件，认证头与 Cookie 不应落盘。
+    // 保存记录可能写入项目文件，认证头与 Cookie 不应落盘；界面预览要照常显示。
     let headers: Vec<(String, String)> = request_headers(draft, &vars)
         .into_iter()
-        .filter(|(key, _)| !matches!(key.to_ascii_lowercase().as_str(), "authorization" | "cookie" | "proxy-authorization" | "x-api-key"))
+        .filter(|(key, _)| {
+            !redact
+                || !matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "authorization" | "cookie" | "proxy-authorization" | "x-api-key"
+                )
+        })
         .collect();
     if !headers.is_empty() {
         out.push('\n');
@@ -1056,14 +1105,26 @@ pub fn request_text(api: &Api, draft: &Draft) -> String {
             .urlencoded
             .iter()
             .filter(|row| row.enabled && !row.key.trim().is_empty() && !row.value.is_empty())
-            .map(|row| format!("{}={}", url_encode(&row.key), url_encode(&expand(&row.value, &vars))))
+            .map(|row| {
+                // 记录会写进项目文件，敏感行只留占位，不能等落盘后再靠 JSON 字段名兜底。
+                let value = if redact && is_sensitive_name(&row.key) {
+                    REDACTED.to_string()
+                } else {
+                    url_encode(&expand(&row.value, &vars))
+                };
+                format!("{}={}", url_encode(&row.key), value)
+            })
             .collect::<Vec<_>>()
             .join("&"),
         BodyMode::FormData => draft
             .form
             .iter()
             .filter(|row| row.enabled && !row.key.trim().is_empty())
-            .map(|row| format!("{}={}", row.key, row.value))
+            .map(|row| {
+                // 文件行落盘只留占位，避免把项目内路径写进记录；敏感行同理。
+                let value = if redact { persistable_row_value(row) } else { row.value.clone() };
+                format!("{}={}", row.key, value)
+            })
             .collect::<Vec<_>>()
             .join("\n"),
         BodyMode::None => String::new(),
@@ -1073,6 +1134,16 @@ pub fn request_text(api: &Api, draft: &Draft) -> String {
         out.push_str(&body);
     }
     out
+}
+
+/// 落盘用的请求文本：敏感字段一律隐藏，供保存记录和发送历史使用。
+pub fn request_text(api: &Api, draft: &Draft) -> String {
+    request_text_inner(api, draft, true)
+}
+
+/// 界面预览用的请求文本：保留真实取值，用户要核对即将发出的内容。
+pub fn request_text_preview(api: &Api, draft: &Draft) -> String {
+    request_text_inner(api, draft, false)
 }
 
 fn url_encode(value: &str) -> String {
@@ -1172,4 +1243,209 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
         year += 1;
     }
     (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    /// 登录接口：用户名和密码都走表单体，是最容易把凭据写进项目文件的场景。
+    fn login_api() -> Api {
+        Api {
+            name: "login".into(),
+            method: "POST".into(),
+            path: "/api/login".into(),
+            alt_paths: Vec::new(),
+            path_ref: None,
+            base_path: String::new(),
+            summary: String::new(),
+            description: String::new(),
+            params: Vec::new(),
+            returns: String::new(),
+            returns_doc: String::new(),
+            deprecated: false,
+            ignored: false,
+            class_name: "AuthController".into(),
+            package: "demo".into(),
+            file: "/project/AuthController.java".into(),
+            line: 0,
+            column: 0,
+            manual_draft: None,
+        }
+    }
+
+    fn row(key: &str, value: &str) -> Row {
+        Row { key: key.into(), value: value.into(), ty: "string".into(), ..Row::default() }
+    }
+
+    /// urlencoded 表单体：用户名明文保留，密码必须被隐藏。
+    fn urlencoded_draft() -> Draft {
+        Draft {
+            host: "http://localhost:8080".into(),
+            body_mode: BodyMode::Urlencoded,
+            urlencoded: vec![row("username", "alice"), row("password", "hunter2")],
+            ..Draft::default()
+        }
+    }
+
+    /// multipart 表单体：同一组字段走 form-data 分支。
+    fn form_draft() -> Draft {
+        Draft {
+            host: "http://localhost:8080".into(),
+            body_mode: BodyMode::FormData,
+            form: vec![row("username", "alice"), row("password", "hunter2")],
+            ..Draft::default()
+        }
+    }
+
+    fn response() -> openidea_plugin::HttpResponse {
+        openidea_plugin::HttpResponse { status: 200, headers: Vec::new(), body: b"{\"ok\":true}".to_vec() }
+    }
+
+    /// 发送链路要过宿主的三道检查：回环地址联网、插件目录读写。
+    fn host_for_send() -> MockHost {
+        let host = MockHost::install()
+            .with_capabilities(&["project.read", "project.write", "storage", "secrets", "net:localhost"]);
+        host.set_setting("defaultHost", "\"http://localhost:8080\"");
+        host
+    }
+
+    /// 落盘文本里不能出现凭据明文，字段名要保留以便用户看出当时发了什么。
+    fn assert_no_credential(text: &str, what: &str) {
+        assert!(!text.contains("hunter2"), "{what} 泄露了密码明文：{text}");
+        assert!(text.contains("password"), "{what} 应保留字段名：{text}");
+    }
+
+    #[test]
+    fn urlencoded_request_text_hides_password() {
+        let _host = MockHost::install();
+        let text = request_text(&login_api(), &urlencoded_draft());
+        assert_no_credential(&text, "urlencoded 请求文本");
+        assert!(text.contains("username=alice"), "非敏感字段应原样保留：{text}");
+    }
+
+    #[test]
+    fn multipart_request_text_hides_password() {
+        let _host = MockHost::install();
+        let text = request_text(&login_api(), &form_draft());
+        assert_no_credential(&text, "form-data 请求文本");
+        assert!(text.contains("username=alice"), "非敏感字段应原样保留：{text}");
+    }
+
+    #[test]
+    fn saved_record_file_hides_urlencoded_password() {
+        let host = MockHost::install();
+        let project = host.invocation().project().expect("mock 默认带项目");
+        let mut debugger = Debugger::default();
+        let draft = urlencoded_draft();
+        let exchange = Exchange {
+            method: "POST".into(),
+            url: "http://localhost:8080/api/login".into(),
+            status: 200,
+            headers: Vec::new(),
+            body: "{\"ok\":true}".into(),
+            bytes: Vec::new(),
+        };
+        debugger.save_record("k", &login_api(), &draft, &exchange).expect("保存记录");
+        debugger.write_records(&project).expect("写记录文件");
+        let text = project.read_file(".apipost/records.json").expect("读取记录文件");
+        assert_no_credential(&text, "records.json");
+    }
+
+    #[test]
+    fn saved_record_file_hides_multipart_password() {
+        let host = MockHost::install();
+        let project = host.invocation().project().expect("mock 默认带项目");
+        let mut debugger = Debugger::default();
+        let draft = form_draft();
+        let exchange = Exchange {
+            method: "POST".into(),
+            url: "http://localhost:8080/api/login".into(),
+            status: 200,
+            headers: Vec::new(),
+            body: "{\"ok\":true}".into(),
+            bytes: Vec::new(),
+        };
+        debugger.save_record("k", &login_api(), &draft, &exchange).expect("保存记录");
+        debugger.write_records(&project).expect("写记录文件");
+        let text = project.read_file(".apipost/records.json").expect("读取记录文件");
+        assert_no_credential(&text, "records.json");
+    }
+
+    #[test]
+    fn history_file_hides_urlencoded_password() {
+        let host = host_for_send();
+        host.on_fetch(|_| Ok(response()));
+        let mut debugger = Debugger::default();
+        let draft = urlencoded_draft();
+        debugger.send("k", &login_api(), &draft, None).expect("发送");
+        let text = host::fs::read_file(&format!("{}/debug-history.json", host::fs::plugin_dir().unwrap()))
+            .expect("读取历史文件");
+        assert_no_credential(&text, "debug-history.json");
+    }
+
+    #[test]
+    fn history_file_hides_multipart_password() {
+        let host = host_for_send();
+        host.on_fetch(|_| Ok(response()));
+        let mut debugger = Debugger::default();
+        let draft = form_draft();
+        debugger.send("k", &login_api(), &draft, None).expect("发送");
+        let text = host::fs::read_file(&format!("{}/debug-history.json", host::fs::plugin_dir().unwrap()))
+            .expect("读取历史文件");
+        assert_no_credential(&text, "debug-history.json");
+    }
+
+    /// 真实发出的请求不能被脱敏影响，否则登录会直接失败。
+    #[test]
+    fn sent_request_keeps_real_password() {
+        let host = host_for_send();
+        host.on_fetch(|_| Ok(response()));
+        let mut debugger = Debugger::default();
+        debugger.send("k", &login_api(), &urlencoded_draft(), None).expect("发送");
+        let sent = host.requests();
+        let body = String::from_utf8(sent[0].body.clone().unwrap_or_default()).expect("请求体");
+        assert!(body.contains("password=hunter2"), "实际请求必须带真实密码：{body}");
+    }
+
+    /// 历史里的草稿用于一键回填，内存里保留明文，但落盘的 JSON 必须脱敏。
+    #[test]
+    fn persisted_history_draft_hides_password() {
+        let host = host_for_send();
+        host.on_fetch(|_| Ok(response()));
+        let mut debugger = Debugger::default();
+        debugger.send("k", &login_api(), &urlencoded_draft(), None).expect("发送");
+        // 内存中的草稿仍可回填，不能被脱敏破坏。
+        let entry = &debugger.history("k")[0];
+        let kept = entry.draft.urlencoded.iter().find(|row| row.key == "password").expect("内存草稿保留密码");
+        assert_eq!(kept.value, "hunter2", "内存草稿用于回填，需保留明文");
+        // 落盘版本走 to_json，敏感值必须清空。
+        let json = entry.to_json().to_string();
+        assert!(!json.contains("hunter2"), "历史 JSON 泄露了密码：{json}");
+    }
+
+    /// 值里偶然出现敏感词不应整段隐藏，否则普通请求会被误伤。
+    #[test]
+    fn ordinary_body_is_not_hidden() {
+        let _host = MockHost::install();
+        let draft = Draft {
+            host: "http://localhost:8080".into(),
+            body_mode: BodyMode::Urlencoded,
+            urlencoded: vec![row("note", "my token expired yesterday")],
+            ..Draft::default()
+        };
+        let text = request_text(&login_api(), &draft);
+        assert!(text.contains("note=my"), "普通字段应保留：{text}");
+        assert!(!text.contains(REDACTED), "值里的敏感词不应触发整段隐藏：{text}");
+    }
+
+    /// 界面预览要显示真实取值，否则用户无法核对即将发出的请求。
+    #[test]
+    fn preview_text_keeps_real_values() {
+        let _host = MockHost::install();
+        let text = request_text_preview(&login_api(), &urlencoded_draft());
+        assert!(text.contains("password=hunter2"), "预览应保留真实密码：{text}");
+        assert!(!text.contains(REDACTED), "预览不应脱敏：{text}");
+    }
 }

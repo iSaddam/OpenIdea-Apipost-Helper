@@ -2013,7 +2013,7 @@ impl Details for Main {
             };
             let classes = self.cache.as_ref().map(|c| c.classes.clone()).unwrap_or_default();
             let draft = self.draft_for(key, &api, &classes);
-            let mut tabs = vec![Tab::new("request", "请求", Pane::Text(crate::debug::request_text(&api, &draft)))];
+            let mut tabs = vec![Tab::new("request", "请求", Pane::Text(crate::debug::request_text_preview(&api, &draft)))];
             match &self.debug.last {
                 Some((last_key, ex)) if last_key == key => {
                     tabs.push(Tab::new("response", "响应", Pane::Text(debug_view::response_text(ex))));
@@ -2039,7 +2039,7 @@ impl Details for Main {
             let api_key = view::manual_endpoint_key(&api);
             let classes = self.cache.as_ref().map(|cached| cached.classes.clone()).unwrap_or_default();
             let draft = self.draft_for(&api_key, &api, &classes);
-            let mut tabs = vec![Tab::new("request", "请求", Pane::Text(debug::request_text(&api, &draft)))];
+            let mut tabs = vec![Tab::new("request", "请求", Pane::Text(debug::request_text_preview(&api, &draft)))];
             if let Some((last_key, ex)) = &self.debug.last {
                 if last_key == &api_key {
                     tabs.push(Tab::new("response", "响应", Pane::Text(debug_view::response_text(ex))));
