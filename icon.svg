@@ -1,6 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect x="2" y="2" width="60" height="60" rx="15" fill="#17263D"/>
-  <path d="M16 22h8l-7 10 7 10h-8L8 32zM48 22h-8l7 10-7 10h8l8-10z" fill="#61D6C5"/>
-  <path d="M29 42l7-20" stroke="#FFBE68" stroke-width="5" stroke-linecap="round"/>
-  <circle cx="32" cy="10" r="3" fill="#FFBE68"/>
+  <defs>
+    <linearGradient id="bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2A4474"/>
+      <stop offset="1" stop-color="#0D172C"/>
+    </linearGradient>
+    <linearGradient id="send" x1="24" y1="42" x2="42" y2="24" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFC66E"/>
+      <stop offset="1" stop-color="#FF7B2B"/>
+    </linearGradient>
+  </defs>
+  <!-- 深色圆角底：浅色/深色主题下都能辨认，内描边避免与深色界面融在一起 -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" fill="none" stroke="#fff" stroke-opacity=".10" stroke-width="1.5"/>
+  <!-- 代码括号：点出插件从 Spring Controller 扫描接口的身份 -->
+  <path d="M19 19 L8.5 32 L19 45" fill="none" stroke="#5ADBC8" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M45 19 L55.5 32 L45 45" fill="none" stroke="#5ADBC8" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- 发送箭头：代表在调试台发出请求 -->
+  <path d="M25 40 L38.5 26.5" fill="none" stroke="url(#send)" stroke-width="6.5" stroke-linecap="round"/>
+  <path d="M29 26.5 H38.5 V36" fill="none" stroke="url(#send)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
