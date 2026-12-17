@@ -1,7 +1,7 @@
 id = "isaddam.apipost-helper"
 name = "Apipost Helper"
 icon = "icon.svg"
-version = "0.1.3"
+version = "0.1.4"
 description = "扫描 Spring Controller，生成接口树，一键同步到 Apipost，并在内置 HTTP Client 中调试。"
 authors = ["iSaddam"]
 license = "MIT"
