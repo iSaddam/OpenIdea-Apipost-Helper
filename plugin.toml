@@ -1,8 +1,9 @@
 id = "isaddam.apipost-helper"
 name = "Apipost Helper"
 icon = "icon.svg"
-version = "0.1.4"
-description = "扫描 Spring Controller，生成接口树，一键同步到 Apipost，并在内置 HTTP Client 中调试。"
+version = "0.2.0"
+description = "扫描 Spring / Kotlin / JAX-RS / OpenFeign 接口，生成接口树、OpenAPI、Markdown 与 .http 请求，一键同步到 Apipost（支持更新已有接口），内置 HTTP Client 调试并预览请求/响应模型；可解析依赖 Jar 中的 DTO，同步后输出分模块统计。"
+change-notes = "0.2.0 — 支持 Kotlin / JAX-RS / OpenFeign 扫描、OpenAPI 3.0 与 Markdown 导出、依赖 Jar DTO 解析、已有接口更新同步与分模块统计、请求/响应模型预览、.http 路径补全，并启用全新图标。"
 authors = ["iSaddam"]
 license = "MIT"
 homepage = "https://github.com/iSaddam/OpenIdea-Apipost-Helper"
@@ -26,6 +27,9 @@ optional = [
     "net:ask",
     "clipboard",
     "project.write",
+    "build.read",
+    "fs.read:~/.m2",
+    "fs.read:~/.gradle",
 ]
 
 [capabilities.reasons]
@@ -41,6 +45,9 @@ optional = [
 "net:ask" = "首次访问未声明的 Apipost 域名时向你确认。"
 "clipboard" = "复制调试响应体。"
 "project.write" = "把生成的 .http 请求写到项目的 .apipost 目录。"
+"build.read" = "读取 Maven / Gradle 依赖清单，用于定位依赖 Jar 并解析其中的 DTO。"
+"fs.read:~/.m2" = "读取本机 Maven 本地仓库中的依赖 Jar，补全源码里引用的外部 DTO。"
+"fs.read:~/.gradle" = "读取本机 Gradle 缓存中的依赖 Jar，补全源码里引用的外部 DTO。"
 
 [[contributes.secrets]]
 name = "apipost-token"
@@ -68,6 +75,26 @@ schema = "settings.upload.json"
 [[contributes.commands]]
 id = "refresh"
 title = "Apipost: 刷新接口树"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "export-openapi"
+title = "Apipost: 导出 OpenAPI"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "export-markdown"
+title = "Apipost: 导出接口文档"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "upload-update"
+title = "Apipost: 上传或更新选中接口"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "preview-model"
+title = "Apipost: 预览接口模型"
 category = "Apipost"
 
 [[contributes.commands]]
@@ -259,12 +286,32 @@ command = "copy-query"
 menu = "editor.context"
 command = "class-json"
 
+[[contributes.menus]]
+menu = "editor.context"
+command = "export-openapi"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "export-markdown"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "upload-update"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "preview-model"
+
 [[contributes.endpoints]]
-files = ["**/*.java"]
+files = ["**/*.java", "**/*.kt"]
 
 [[contributes.providers]]
 kinds = ["line-markers"]
-languages = ["java"]
+languages = ["java", "kotlin"]
+
+[[contributes.providers]]
+kinds = ["completion"]
+languages = ["http"]
 
 [[contributes.statusBar]]
 id = "apipost-count"

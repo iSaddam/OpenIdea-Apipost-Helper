@@ -1202,6 +1202,54 @@ body.resizing {
   background: transparent;
 }
 
+.model-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 10px 12px;
+}
+
+.model-section h4 {
+  margin: 0 0 6px;
+  color: var(--ap-strong);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.model-section h4 .mono {
+  margin-left: 6px;
+  color: var(--ap-muted);
+  font-family: var(--ap-mono);
+  font-weight: 400;
+}
+
+.model-doc {
+  margin: 0 0 6px;
+  color: var(--ap-muted);
+}
+
+.model-fields {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.model-fields th,
+.model-fields td {
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--ap-border);
+  text-align: left;
+}
+
+.model-sample {
+  margin-top: 8px;
+}
+
+.model-sample summary {
+  cursor: pointer;
+  color: var(--ap-muted);
+  margin-bottom: 4px;
+}
+
 @media (max-width: 520px) {
   .url-row {
     grid-template-columns: 61px minmax(80px, 1fr) 67px 67px;

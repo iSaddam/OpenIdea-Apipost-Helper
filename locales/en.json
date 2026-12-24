@@ -39,5 +39,17 @@
   "还没有保存记录。发送请求后点「保存记录」。": "No saved records yet. Send a request and click \"保存记录\".",
   "扫描完成，共 {n} 个接口": "Scan finished, {n} endpoints",
   "已选择项目 {id}": "Selected project {id}",
-  "Token 已保存到系统钥匙串。": "Token saved to the system keychain."
+  "Token 已保存到系统钥匙串。": "Token saved to the system keychain.",
+  "模型": "Model",
+  "请求体模型": "Request Model",
+  "响应模型": "Response Model",
+  "示例 JSON": "Sample JSON",
+  "导出 OpenAPI": "Export OpenAPI",
+  "导出 Markdown 文档": "Export Markdown",
+  "导出 Markdown": "Export Markdown",
+  "上传或更新到 Apipost": "Upload or Update in Apipost",
+  "查看接口模型": "View Endpoint Model",
+  "先选择一个接口": "Select an endpoint first",
+  "没有可展开的字段": "No expandable fields",
+  "当前接口没有请求/响应模型": "This endpoint has no request/response model"
 }

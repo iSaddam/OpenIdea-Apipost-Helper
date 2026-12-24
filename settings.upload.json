@@ -20,5 +20,9 @@
     "uploadEnvServers": { "type": "string", "title": "上传的环境服务器", "description": "每行 名称=地址，例如 默认服务器=http://localhost:8080。", "multiline": true, "default": "默认服务器=http://localhost:8080" }
     ,
     "latestVersion": { "type": "string", "title": "可用的新版本号", "description": "填写后，状态栏会在版本不一致时提示升级；留空不提示。", "default": "" }
+    ,
+    "updateExisting": { "type": "string", "title": "同步时更新已有接口", "description": "1 表示云端已存在同方法同路径的接口时上传覆盖更新；0 表示跳过已存在接口。", "enum": ["0", "1"], "default": "0" }
+    ,
+    "dependencyJars": { "type": "string", "title": "解析依赖 Jar 中的 DTO", "description": "1 表示从 Maven / Gradle 依赖 Jar 补齐请求体 DTO 字段；0 表示只扫项目源码。", "enum": ["1", "0"], "default": "1" }
   }
 }

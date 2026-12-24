@@ -15,7 +15,11 @@ const TOKEN_SECRET: &str = "apipost-token";
 /// 服务地址，去掉末尾斜杠，避免拼出双斜杠。
 pub fn server_url() -> String {
     let raw = host::setting_string("serverUrl").unwrap_or_default();
-    let raw = if raw.trim().is_empty() { DEFAULT_SERVER.to_string() } else { raw.trim().to_string() };
+    let raw = if raw.trim().is_empty() {
+        DEFAULT_SERVER.to_string()
+    } else {
+        raw.trim().to_string()
+    };
     raw.trim_end_matches('/').to_string()
 }
 
@@ -27,7 +31,10 @@ pub fn has_token() -> bool {
 fn headers() -> Vec<(String, String)> {
     let lang = host::setting_string("language").unwrap_or_else(|| "zh-cn".into());
     vec![
-        ("Apipost-Token".into(), format!("{{{{secret:{TOKEN_SECRET}}}}}")),
+        (
+            "Apipost-Token".into(),
+            format!("{{{{secret:{TOKEN_SECRET}}}}}"),
+        ),
         ("Apipost-Language".into(), lang),
         ("Apipost-Terminal".into(), "idea".into()),
         ("Apipost-Version".into(), "1.1.0".into()),
@@ -56,15 +63,27 @@ fn call(method: &str, path: &str, body: Option<Value>) -> Result<Value, Error> {
     };
     let res = host::fetch(&req)?;
     let text = res.text();
-    let v: Value = serde_json::from_str(&text)
-        .map_err(|_| Error::Failed(format!("Apipost 返回了非 JSON 内容（HTTP {}）：{}", res.status, clip(&text))))?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| {
+        Error::Failed(format!(
+            "Apipost 返回了非 JSON 内容（HTTP {}）：{}",
+            res.status,
+            clip(&text)
+        ))
+    })?;
     match v.get("code").and_then(Value::as_i64) {
         Some(0) => Ok(v.get("data").cloned().unwrap_or(Value::Null)),
-        Some(11000) => Err(Error::Failed("Token 无效或已过期，请重新执行「Apipost: 设置 Token」。".into())),
+        Some(11000) => Err(Error::Failed(
+            "Token 无效或已过期，请重新执行「Apipost: 设置 Token」。".into(),
+        )),
         // 10003：同一个 target_id 或同名接口已经在云端存在
         Some(10003) => {
-            let msg = v.get("msg").and_then(Value::as_str).unwrap_or("云端已存在同名接口");
-            Err(Error::Failed(format!("{msg}，请先在 Apipost 网页端删除再传。")))
+            let msg = v
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("云端已存在同名接口");
+            Err(Error::Failed(format!(
+                "{msg}（10003），请先在 Apipost 网页端删除再传。"
+            )))
         }
         _ => {
             let msg = v.get("msg").and_then(Value::as_str).unwrap_or("未知错误");
@@ -97,8 +116,13 @@ pub fn email_login(email: &str, password: &str) -> Result<String, Error> {
     };
     let res = host::fetch(&req)?;
     let text = res.text();
-    let v: Value = serde_json::from_str(&text)
-        .map_err(|_| Error::Failed(format!("Apipost 返回了非 JSON 内容（HTTP {}）：{}", res.status, clip(&text))))?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| {
+        Error::Failed(format!(
+            "Apipost 返回了非 JSON 内容（HTTP {}）：{}",
+            res.status,
+            clip(&text)
+        ))
+    })?;
     if v.get("code").and_then(Value::as_i64) != Some(0) {
         let msg = v.get("msg").and_then(Value::as_str).unwrap_or("未知错误");
         return Err(Error::Failed(format!("登录失败：{msg}")));
@@ -113,7 +137,9 @@ pub fn email_login(email: &str, password: &str) -> Result<String, Error> {
             return Ok(token.to_string());
         }
     }
-    Err(Error::Failed("登录成功但没有返回 Token，请改用「Apipost: 设置 Token」。".into()))
+    Err(Error::Failed(
+        "登录成功但没有返回 Token，请改用「Apipost: 设置 Token」。".into(),
+    ))
 }
 
 /// 一个可选的项目：团队名 / 项目名 / 两个 id。
@@ -135,23 +161,44 @@ impl Project {
 /// 取字段，兼容两种命名：线上接口返回的是 `team_id` / `project_id`，
 /// 而官方 IDEA 插件的实体用的是 `teamId` / `projectId`，两边都要认。
 fn field<'a>(v: &'a Value, camel: &str, snake: &str) -> Option<&'a str> {
-    v.get(camel).or_else(|| v.get(snake)).and_then(Value::as_str)
+    v.get(camel)
+        .or_else(|| v.get(snake))
+        .and_then(Value::as_str)
 }
 
 /// 拉取团队和项目树，摊平成可选列表。
 pub fn projects() -> Result<Vec<Project>, Error> {
     let data = call("GET", "/plugin/project/v1/tp_tree_list", None)?;
     let mut out = Vec::new();
-    let Some(teams) = data.as_array() else { return Ok(out) };
+    let Some(teams) = data.as_array() else {
+        return Ok(out);
+    };
     for team in teams {
-        let team_name = team.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let team_name = team
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let team_id = field(team, "teamId", "team_id").unwrap_or("").to_string();
-        let Some(list) = team.get("project").and_then(Value::as_array) else { continue };
+        let Some(list) = team.get("project").and_then(Value::as_array) else {
+            continue;
+        };
         for p in list {
-            let name = p.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            let id = field(p, "projectId", "project_id").unwrap_or("").to_string();
+            let name = p
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let id = field(p, "projectId", "project_id")
+                .unwrap_or("")
+                .to_string();
             if !id.is_empty() {
-                out.push(Project { team_name: team_name.clone(), team_id: team_id.clone(), name, id });
+                out.push(Project {
+                    team_name: team_name.clone(),
+                    team_id: team_id.clone(),
+                    name,
+                    id,
+                });
             }
         }
     }
@@ -179,7 +226,11 @@ pub fn folder_id(path: &str) -> String {
 fn param_value(p: &Param) -> String {
     // 给个能直接跑通的示例值，比空串更接近 IDEA 插件的默认行为
     let ty = p.ty.to_ascii_lowercase();
-    if ty.contains("int") || ty.contains("long") || ty.contains("short") || ty.contains("bigdecimal") {
+    if ty.contains("int")
+        || ty.contains("long")
+        || ty.contains("short")
+        || ty.contains("bigdecimal")
+    {
         "0".into()
     } else if ty.contains("bool") {
         "true".into()
@@ -208,7 +259,11 @@ fn param_json(seed: &str, p: &Param, rule: crate::naming::Rule) -> Value {
 }
 
 /// 把 DTO 字段拼成示例 JSON；只处理一层，泛型/继承留到后续版本。
-fn body_sample(api: &Api, classes: &HashMap<String, ClassInfo>, rule: crate::naming::Rule) -> (String, Vec<Value>) {
+fn body_sample(
+    api: &Api,
+    classes: &HashMap<String, ClassInfo>,
+    rule: crate::naming::Rule,
+) -> (String, Vec<Value>) {
     let (value, fields) = body_schema(api, classes);
     if fields.is_empty() {
         return (value.to_string(), Vec::new());
@@ -258,7 +313,9 @@ fn api_json(
             .collect();
         // 参数顺序跟源码签名保持一致，Apipost 里编辑时更直观
         list.sort_by_key(|p| p.order);
-        list.into_iter().map(|p| param_json(&seed, p, rule)).collect()
+        list.into_iter()
+            .map(|p| param_json(&seed, p, rule))
+            .collect()
     };
     let mut query = pick(ParamKind::Query);
     let mut restful = pick(ParamKind::Path);
@@ -291,7 +348,9 @@ fn api_json(
             draft
                 .rows(kind)
                 .iter()
-                .filter(|row| !row.key.trim().is_empty() && !filters.iter().any(|name| name == &row.key))
+                .filter(|row| {
+                    !row.key.trim().is_empty() && !filters.iter().any(|name| name == &row.key)
+                })
                 .map(|row| {
                     let key = param_key(&row.key, rule);
                     json!({
@@ -313,10 +372,18 @@ fn api_json(
         header = rows_for(crate::debug::RowKind::Header);
         cookie = rows_for(crate::debug::RowKind::Cookie);
         match draft.body_mode {
-            crate::debug::BodyMode::None => json!({ "mode": "none", "raw": "", "raw_parameter": [], "raw_schema": {} }),
-            crate::debug::BodyMode::FormData => json!({ "mode": "multipart", "parameter": rows_for(crate::debug::RowKind::FormData), "raw": "", "raw_parameter": [], "raw_schema": {} }),
-            crate::debug::BodyMode::Urlencoded => json!({ "mode": "urlencoded", "parameter": rows_for(crate::debug::RowKind::Urlencoded), "raw": "", "raw_parameter": [], "raw_schema": {} }),
-            crate::debug::BodyMode::Raw => json!({ "mode": draft.raw_kind.name(), "raw": draft.body, "raw_parameter": [], "raw_schema": {} }),
+            crate::debug::BodyMode::None => {
+                json!({ "mode": "none", "raw": "", "raw_parameter": [], "raw_schema": {} })
+            }
+            crate::debug::BodyMode::FormData => {
+                json!({ "mode": "multipart", "parameter": rows_for(crate::debug::RowKind::FormData), "raw": "", "raw_parameter": [], "raw_schema": {} })
+            }
+            crate::debug::BodyMode::Urlencoded => {
+                json!({ "mode": "urlencoded", "parameter": rows_for(crate::debug::RowKind::Urlencoded), "raw": "", "raw_parameter": [], "raw_schema": {} })
+            }
+            crate::debug::BodyMode::Raw => {
+                json!({ "mode": draft.raw_kind.name(), "raw": draft.body, "raw_parameter": [], "raw_schema": {} })
+            }
         }
     } else if !parts.is_empty() {
         let mut parameter = form.clone();
@@ -336,7 +403,10 @@ fn api_json(
     request.insert("pre_tasks".into(), json!([]));
     request.insert("post_tasks".into(), json!([]));
     request.insert("body".into(), body);
-    request.insert("query".into(), json!({ "query_add_equal": 1, "parameter": query }));
+    request.insert(
+        "query".into(),
+        json!({ "query_add_equal": 1, "parameter": query }),
+    );
     request.insert("restful".into(), json!({ "parameter": restful }));
     request.insert("header".into(), json!({ "parameter": header }));
     request.insert("cookie".into(), json!({ "parameter": cookie }));
@@ -346,7 +416,11 @@ fn api_json(
     // Host 前缀只影响上传后的完整地址，路径本身保持项目里的写法
     let prefix = host::setting_string("hostPrefix").unwrap_or_default();
     let prefix = prefix.trim().trim_end_matches('/');
-    let url = if prefix.is_empty() { api.path.clone() } else { format!("{prefix}{}", api.path) };
+    let url = if prefix.is_empty() {
+        api.path.clone()
+    } else {
+        format!("{prefix}{}", api.path)
+    };
     json!({
         "project_id": project_id,
         "target_type": "api",
@@ -367,7 +441,9 @@ fn api_json(
 
 /// 参数过滤名单：每行一个参数名，上传时这些参数直接丢掉。
 pub fn filtered_params() -> Vec<String> {
-    let Some(raw) = host::setting_string("paramFilterList") else { return Vec::new() };
+    let Some(raw) = host::setting_string("paramFilterList") else {
+        return Vec::new();
+    };
     raw.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -378,7 +454,9 @@ pub fn filtered_params() -> Vec<String> {
 /// 参数映射：`原名=目标名`，上传时按映射改名。
 pub fn param_mapping() -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let Some(raw) = host::setting_string("paramMappingList") else { return out };
+    let Some(raw) = host::setting_string("paramMappingList") else {
+        return out;
+    };
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -396,7 +474,10 @@ pub fn param_mapping() -> HashMap<String, String> {
 
 /// 参数名最终取值：先做映射，再套命名规则。
 fn param_key(name: &str, rule: crate::naming::Rule) -> String {
-    let mapped = param_mapping().get(name).cloned().unwrap_or_else(|| name.to_string());
+    let mapped = param_mapping()
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| name.to_string());
     rule.apply(&mapped)
 }
 
@@ -418,14 +499,21 @@ fn target_id(api: &Api) -> u64 {
 pub struct Plan<'a> {
     pub fresh: Vec<&'a Api>,
     pub existing: Vec<&'a Api>,
+    /// 需要覆盖更新的已有接口及云端 target_id。
+    pub updates: Vec<(&'a Api, u64)>,
 }
 
 impl<'a> Plan<'a> {
     pub fn summary(&self) -> String {
-        if self.fresh.is_empty() {
+        if self.fresh.is_empty() && self.updates.is_empty() {
             format!("{} 个接口都已存在于云端，没有新增", self.existing.len())
         } else {
-            format!("将新增 {} 个接口，{} 个已存在并跳过", self.fresh.len(), self.existing.len())
+            format!(
+                "将新增 {} 个接口，更新 {} 个已有接口，{} 个已存在并跳过",
+                self.fresh.len(),
+                self.updates.len(),
+                self.existing.len()
+            )
         }
     }
 
@@ -443,7 +531,16 @@ impl<'a> Plan<'a> {
             out.push_str(&format!("= {} {}（已存在）\n", a.method, a.path));
         }
         if self.existing.len() > 20 {
-            out.push_str(&format!("… 另有 {} 个已存在接口\n", self.existing.len() - 20));
+            out.push_str(&format!(
+                "… 另有 {} 个已存在接口\n",
+                self.existing.len() - 20
+            ));
+        }
+        for (a, _) in self.updates.iter().take(20) {
+            out.push_str(&format!("~ {} {}（将更新）\n", a.method, a.path));
+        }
+        if self.updates.len() > 20 {
+            out.push_str(&format!("… 另有 {} 个更新接口\n", self.updates.len() - 20));
         }
         out
     }
@@ -460,15 +557,37 @@ pub struct RemoteApi {
 
 /// 拉取项目下全部接口。字段缺失时留空，不因单条异常中断。
 pub fn list_remote(project_id: &str) -> Result<Vec<RemoteApi>, Error> {
-    let data = call("GET", &format!("/plugin/api/v1/list?project_id={project_id}"), None)?;
-    let Some(list) = data.get("list").and_then(Value::as_array) else { return Ok(Vec::new()) };
+    let data = call(
+        "GET",
+        &format!("/plugin/api/v1/list?project_id={project_id}"),
+        None,
+    )?;
+    let Some(list) = data.get("list").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
     let mut out = Vec::new();
     for item in list {
         out.push(RemoteApi {
-            name: item.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-            method: item.get("method").and_then(Value::as_str).unwrap_or("GET").to_string(),
-            url: item.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
-            description: item.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+            name: item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            method: item
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET")
+                .to_string(),
+            url: item
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            description: item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         });
     }
     Ok(out)
@@ -496,8 +615,14 @@ pub struct RemoteEntry {
 /// 上传前必须先看这份清单：云端按 target_id 判重，但同名目录/接口也会报 10003，
 /// 只比 target_id 会漏掉这类冲突。
 pub fn remote_entries(project_id: &str) -> Result<Vec<RemoteEntry>, Error> {
-    let data = call("GET", &format!("/plugin/api/v1/list?project_id={project_id}"), None)?;
-    let Some(list) = data.get("list").and_then(Value::as_array) else { return Ok(Vec::new()) };
+    let data = call(
+        "GET",
+        &format!("/plugin/api/v1/list?project_id={project_id}"),
+        None,
+    )?;
+    let Some(list) = data.get("list").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
     let mut out = Vec::new();
     for item in list {
         // target_id 可能是字符串也可能是数字，两种都要认，
@@ -509,11 +634,31 @@ pub fn remote_entries(project_id: &str) -> Result<Vec<RemoteEntry>, Error> {
         };
         out.push(RemoteEntry {
             id,
-            target_type: item.get("target_type").and_then(Value::as_str).unwrap_or("api").to_string(),
-            name: item.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-            parent: item.get("parent_id").and_then(Value::as_str).unwrap_or("0").to_string(),
-            method: item.get("method").and_then(Value::as_str).unwrap_or("").to_string(),
-            url: item.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
+            target_type: item
+                .get("target_type")
+                .and_then(Value::as_str)
+                .unwrap_or("api")
+                .to_string(),
+            name: item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            parent: item
+                .get("parent_id")
+                .and_then(Value::as_str)
+                .unwrap_or("0")
+                .to_string(),
+            method: item
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            url: item
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         });
     }
     Ok(out)
@@ -602,6 +747,16 @@ pub fn route_type() -> RouteType {
     }
 }
 
+/// 设置里的「同步时更新已有接口」开关；未配置时沿用跳过策略。
+pub fn update_existing() -> bool {
+    matches!(
+        host::setting_string("updateExisting")
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true")
+    )
+}
+
 /// 一个环境：名字 + 若干服务器（名字 + 前缀地址）。
 pub struct Env {
     pub name: String,
@@ -645,20 +800,25 @@ pub fn create_env(project_id: &str, envs: &[Env]) -> Result<String, Error> {
 
 /// 生成分享链接。
 pub fn share_link(project_id: &str) -> Result<String, Error> {
-    let data = call("GET", &format!("/plugin/idea/v1/share?project_id={project_id}"), None)?;
+    let data = call(
+        "GET",
+        &format!("/plugin/idea/v1/share?project_id={project_id}"),
+        None,
+    )?;
     data.get("url")
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| Error::Failed("云端没有返回分享链接".into()))
 }
 
-/// 计算上传计划。
+/// 生成上传计划；`update` 为真时把已存在的接口按云端 target_id 覆盖更新。
 /// 判重有两条依据：target_id 相同，或「方法 + 路径」相同。
 /// 云端同名接口会返回 10003 让整批失败，只比 target_id 会漏掉早期用其它
 /// id 规则上传过的接口，所以两条都要看。
-pub fn plan<'a>(apis: &'a [Api], remote: &[RemoteEntry]) -> Plan<'a> {
+pub fn plan_with_update<'a>(apis: &'a [Api], remote: &[RemoteEntry], update: bool) -> Plan<'a> {
     let mut ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut path_ids: HashMap<String, u64> = HashMap::new();
     for entry in remote {
         // 云端 id 写法不统一：老的是十六进制字符串，新的是十进制数字，两种都收集。
         if let Ok(n) = entry.id.parse::<u64>() {
@@ -668,20 +828,51 @@ pub fn plan<'a>(apis: &'a [Api], remote: &[RemoteEntry]) -> Plan<'a> {
             ids.insert(n);
         }
         if entry.target_type == "api" {
-            paths.insert(format!("{} {}", entry.method.to_ascii_uppercase(), normalize_path(&entry.url)));
+            let key = format!(
+                "{} {}",
+                entry.method.to_ascii_uppercase(),
+                normalize_path(&entry.url)
+            );
+            // `123456789` 同时能被十六进制解析；纯数字按十进制优先，
+            // 只有带 a-f 字母的历史十六进制 id 才走十六进制。
+            let preferred = if entry.id.chars().all(|c| c.is_ascii_digit()) {
+                entry.id.parse::<u64>().ok()
+            } else {
+                u64::from_str_radix(&entry.id, 16).ok()
+            };
+            if let Some(n) = preferred {
+                path_ids.entry(key.clone()).or_insert(n);
+            }
+            paths.insert(key);
         }
     }
     let mut fresh = Vec::new();
     let mut already = Vec::new();
+    let mut updates = Vec::new();
     for a in apis {
         let key = format!("{} {}", a.method.to_ascii_uppercase(), a.path);
         if ids.contains(&target_id(a)) || paths.contains(&key) {
-            already.push(a);
+            if update {
+                if let Some(id) = path_ids.get(&key).copied().or_else(|| {
+                    let target = target_id(a);
+                    ids.contains(&target).then_some(target)
+                }) {
+                    updates.push((a, id));
+                } else {
+                    already.push(a);
+                }
+            } else {
+                already.push(a);
+            }
         } else {
             fresh.push(a);
         }
     }
-    Plan { fresh, existing: already }
+    Plan {
+        fresh,
+        existing: already,
+        updates,
+    }
 }
 
 /// 上传一批接口。`parents` 是每个接口自己的上级目录 id，
@@ -692,66 +883,136 @@ pub fn upload(
     parent_id: &str,
     parents: &HashMap<String, String>,
     classes: &HashMap<String, ClassInfo>,
+    root: Option<&str>,
 ) -> Result<String, Error> {
-    if plan.fresh.is_empty() && plan.existing.is_empty() {
+    if plan.fresh.is_empty() && plan.existing.is_empty() && plan.updates.is_empty() {
         return Err(Error::Invalid("没有可上传的接口".into()));
     }
     // 复用用户确认的计划，避免二次查询云端让实际上传集合与预览不同。
-    if plan.fresh.is_empty() {
+    if plan.fresh.is_empty() && plan.updates.is_empty() {
         return Ok(plan.summary());
     }
-    let list: Vec<Value> = plan
-        .fresh
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            let key = format!("{} {}", a.method, a.path);
-            let parent = parents.get(&key).map(String::as_str).unwrap_or(parent_id);
-            api_json(a, project_id, parent, target_id(a), i, classes)
-        })
-        .collect();
+    // 把待新增与待更新的接口合并成一个批次，服务端按 target_id 识别同一个接口。
+    let mut items: Vec<(&Api, u64)> = plan.fresh.iter().map(|a| (*a, target_id(a))).collect();
+    items.extend(plan.updates.iter().map(|(a, id)| (*a, *id)));
     let strategy: i64 = host::setting_string("responseStrategy")
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(1);
-    let body = json!({ "apis": list, "response_strategy": strategy });
-    let data = match call("POST", "/plugin/idea/v1/api_upload", Some(body)) {
-        Ok(data) => data,
+    let body = json!({
+        "apis": items
+            .iter()
+            .enumerate()
+            .map(|(i, (a, id))| {
+                let key = format!("{} {}", a.method, a.path);
+                let parent = parents.get(&key).map(String::as_str).unwrap_or(parent_id);
+                api_json(a, project_id, parent, *id, i, classes)
+            })
+            .collect::<Vec<_>>(),
+        "response_strategy": strategy,
+    });
+    let total_fresh = plan.fresh.len();
+    let total_updates = plan.updates.len();
+    let mut uploaded = 0usize;
+    let mut updated = 0usize;
+    let mut failed: Vec<String> = Vec::new();
+    let _data = match call("POST", "/plugin/idea/v1/api_upload", Some(body)) {
+        Ok(data) => {
+            uploaded = total_fresh;
+            updated = total_updates;
+            data
+        }
         Err(first) => {
             // 整批失败通常是个别接口冲突（例如云端已有同名接口）。
             // 逐个重试定位问题项并跳过其余的，比整批放弃更有用。
-            let mut ok = 0usize;
-            let mut failed: Vec<String> = Vec::new();
-            for (i, a) in plan.fresh.iter().enumerate() {
+            for (i, (a, id)) in items.iter().enumerate() {
                 let key = format!("{} {}", a.method, a.path);
                 let parent = parents.get(&key).map(String::as_str).unwrap_or(parent_id);
                 let single = json!({
-                    "apis": [api_json(a, project_id, parent, target_id(a), i, classes)],
+                    "apis": [api_json(a, project_id, parent, *id, i, classes)],
                     "response_strategy": strategy,
                 });
                 match call("POST", "/plugin/idea/v1/api_upload", Some(single)) {
-                    Ok(_) => ok += 1,
-                    Err(e) => failed.push(format!("{} {}（{}）", a.method, a.path, e)),
+                    Ok(_) => {
+                        if i < total_fresh {
+                            uploaded += 1;
+                        } else {
+                            updated += 1;
+                        }
+                    }
+                    Err(e) => {
+                        let text = e.to_string();
+                        // 服务端不支持覆盖更新时保留原接口，提示用户而不是整批失败。
+                        if i >= total_fresh && text.contains("10003") {
+                            failed
+                                .push(format!("{} {}（云端拒绝更新：{}）", a.method, a.path, text));
+                        } else {
+                            failed.push(format!("{} {}（{}）", a.method, a.path, text));
+                        }
+                    }
                 }
             }
-            if ok == 0 {
+            if uploaded + updated == 0 && failed.is_empty() {
                 return Err(first);
             }
-            let mut msg = format!("已上传 {ok} 个接口，{} 个失败", failed.len());
-            for item in failed.iter().take(3) {
-                msg.push_str(&format!("\n- {item}"));
+            if uploaded + updated == 0 {
+                return Err(Error::Failed(format!(
+                    "上传失败：\n- {}",
+                    failed.join("\n- ")
+                )));
             }
-            return Ok(msg);
+            // 逐条重试成功但没有服务端汇总数据；后续统计以本地计数为准。
+            json!({})
         }
     };
-    // 服务端有的版本只回 msg，不保证有结构化的 data
-    if let Some(msg) = data.get("msg").and_then(Value::as_str) {
-        return Ok(msg.to_string());
-    }
     let skipped = plan.existing.len();
-    let uploaded = plan.fresh.len();
+    let mut msg = format!("已上传 {uploaded} 个新增接口，更新 {updated} 个已有接口");
     if skipped > 0 {
-        Ok(format!("已上传 {uploaded} 个接口，{skipped} 个已存在并跳过"))
-    } else {
-        Ok(format!("已上传 {uploaded} 个接口"))
+        msg.push_str(&format!("，{skipped} 个已存在并跳过"));
     }
+    if !failed.is_empty() {
+        msg.push_str(&format!("，{} 个失败", failed.len()));
+    }
+    // 按项目模块统计导入结果，用户可以直接看出哪个模块没有同步成功。
+    let mut module_stats: std::collections::BTreeMap<String, (usize, usize, usize, usize)> =
+        std::collections::BTreeMap::new();
+    let module_name = |api: &Api| -> String {
+        root.map(|r| crate::view::module_of(&api.file, r))
+            .unwrap_or_else(|| "(根目录)".into())
+    };
+    for (i, (a, _)) in items.iter().enumerate() {
+        let stat = module_stats.entry(module_name(a)).or_default();
+        let failed_item = failed
+            .iter()
+            .any(|line| line.starts_with(&format!("{} {}", a.method, a.path)));
+        if i < total_fresh {
+            if failed_item {
+                stat.3 += 1;
+            } else {
+                stat.0 += 1;
+            }
+        } else if failed_item {
+            stat.2 += 1;
+        } else {
+            stat.1 += 1;
+        }
+    }
+    for a in &plan.existing {
+        let stat = module_stats.entry(module_name(a)).or_default();
+        stat.2 += 1;
+    }
+    if !module_stats.is_empty() {
+        msg.push_str("\n分模块统计：");
+        for (module, (new_count, upd_count, skip_count, fail_count)) in module_stats {
+            msg.push_str(&format!(
+                "\n- {module}：新增 {new_count}，更新 {upd_count}，跳过 {skip_count}，失败 {fail_count}"
+            ));
+        }
+    }
+    if !failed.is_empty() {
+        msg.push_str("\n失败明细：");
+        for item in failed.iter().take(5) {
+            msg.push_str(&format!("\n- {item}"));
+        }
+    }
+    Ok(msg)
 }

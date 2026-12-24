@@ -64,6 +64,7 @@
     selectedKind: "none",
     apiKey: null,
     detail: null,
+    model: null,
     draft: null,
     response: null,
     historyCount: 0,
@@ -164,6 +165,7 @@
     api.selectedKind = next.selectedKind || "none";
     api.apiKey = next.apiKey || null;
     api.detail = next.api || null;
+    api.model = next.model || null;
     api.draft = next.draft || null;
     api.response = next.response || null;
     api.historyCount = Number(next.historyCount || 0);
@@ -219,6 +221,8 @@
             `<span class="sep"></span>`,
             iconButton("cloud", "上传到 Apipost", "upload"),
             iconButton("cloudDown", "拉取云端接口", "pull"),
+            iconButton("download", "导出 OpenAPI", "export-openapi"),
+            iconButton("save", "导出 Markdown 文档", "export-markdown"),
           ].join("")
         : [
             iconButton("refresh", "刷新接口树", "refresh"),
@@ -228,6 +232,8 @@
             `<span class="sep"></span>`,
             iconButton("code", "生成 .http", "open-http"),
             iconButton("cloud", "上传到 Apipost", "upload"),
+            iconButton("download", "导出 OpenAPI", "export-openapi"),
+            iconButton("save", "导出 Markdown 文档", "export-markdown"),
             iconButton("share", "生成分享链接", "share"),
           ].join("");
     root.innerHTML = `
@@ -473,6 +479,7 @@
       ["body", "Body"],
       ["cookies", "Cookie"],
       ["response", "Response"],
+      ["model", "模型"],
     ];
     host.innerHTML = `
       <div class="request-actions">
@@ -510,10 +517,52 @@
   function renderRequestContent() {
     if (activeTab === "response") return renderResponse();
     if (activeTab === "body") return renderBody();
+    if (activeTab === "model") return renderModel();
     const rowsKey = currentRowsKey();
     if (!rowsKey) return `<div class="empty">当前页签没有参数</div>`;
     if (activeTab === "header" || activeTab === "cookies") return compactRowsTable(rowsKey);
     return rowsTable(rowsKey);
+  }
+
+  function renderModelFields(model) {
+    const fields = Array.isArray(model?.fields) ? model.fields : [];
+    if (!fields.length) return `<div class="empty">没有可展开的字段</div>`;
+    return `<table class="data-table model-fields">
+      <thead><tr><th>字段</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
+      <tbody>${fields
+        .map(
+          (field) => `<tr>
+            <td class="mono">${escapeHtml(field.name || "")}</td>
+            <td class="mono">${escapeHtml(field.type || "")}</td>
+            <td>${field.required ? "是" : "—"}</td>
+            <td>${escapeHtml(field.description || "")}</td>
+          </tr>`,
+        )
+        .join("")}</tbody>
+    </table>`;
+  }
+
+  function renderModelSection(title, model) {
+    if (!model) return `<section class="model-section"><h4>${escapeHtml(title)}</h4><div class="empty">没有模型信息</div></section>`;
+    const sample = JSON.stringify(model.sample ?? null, null, 2);
+    return `<section class="model-section">
+      <h4>${escapeHtml(title)} <span class="mono">${escapeHtml(model.type || "")}</span></h4>
+      ${model.description ? `<p class="model-doc">${escapeHtml(model.description)}</p>` : ""}
+      ${renderModelFields(model)}
+      <details class="model-sample" open>
+        <summary>示例 JSON</summary>
+        <pre class="response-body">${escapeHtml(sample)}</pre>
+      </details>
+    </section>`;
+  }
+
+  function renderModel() {
+    const model = api.model;
+    if (!model) return `<div class="empty">当前接口没有请求/响应模型</div>`;
+    return `<div class="model-view">
+      ${renderModelSection("请求体模型", model.request)}
+      ${renderModelSection("响应模型", model.response)}
+    </div>`;
   }
 
   function modeChip(modeName, label) {
@@ -742,6 +791,10 @@
       }
       items.push({ label: "生成 .http", action: "open-http", icon: "link", key: node.key });
       items.push({ label: "上传到 Apipost", action: "upload", icon: "cloud", key: node.key });
+      items.push({ label: "上传或更新到 Apipost", action: "upload-update", icon: "cloud", key: node.key });
+      items.push({ label: "查看接口模型", action: "preview-model", icon: "eye", key: node.key });
+      items.push({ label: "导出 OpenAPI", action: "export-openapi", icon: "download", key: node.key });
+      items.push({ label: "导出 Markdown", action: "export-markdown", icon: "save", key: node.key });
       items.push("-");
       items.push({ label: "复制完整地址", action: "copy-url", icon: "copy", key: node.key });
       items.push({ label: "复制接口路径", action: "copy-path", icon: "copy", key: node.key });
@@ -763,6 +816,8 @@
     } else {
       items.push({ label: "生成 .http", action: "open-http", icon: "link", key: node.key });
       items.push({ label: "上传到 Apipost", action: "upload", icon: "cloud", key: node.key });
+      items.push({ label: "导出 OpenAPI", action: "export-openapi", icon: "download", key: node.key });
+      items.push({ label: "导出 Markdown", action: "export-markdown", icon: "save", key: node.key });
       items.push("-");
       items.push({
         label: collapsed.has(node.key) ? "展开" : "折叠",
@@ -899,6 +954,26 @@
         break;
       case "upload":
         post({ op: "upload", key: mode === "auto" && key === api.selected ? key : api.selected });
+        break;
+      case "upload-update":
+        post({ op: "uploadUpdate", key });
+        break;
+      case "export-openapi":
+      case "export-markdown": {
+        const nodeKey = target.dataset.key || "";
+        post({
+          op: action === "export-openapi" ? "exportOpenApi" : "exportMarkdown",
+          key: nodeKey || undefined,
+        });
+        break;
+      }
+      case "preview-model":
+        if (!api.apiKey) {
+          showToast("先选择一个接口", "error");
+          break;
+        }
+        activeTab = "model";
+        renderRequest();
         break;
       case "open-http":
         post({ op: "openHttp", key });

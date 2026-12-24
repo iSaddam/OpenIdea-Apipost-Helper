@@ -37,6 +37,11 @@
 | 上传环境 | `Apipost: 上传环境` / 树工具栏「分享」旁的命令 |
 | 生成分享链接 | 树工具栏「分享」/ `Apipost: 生成分享链接` |
 | 测试连接 | `Apipost: 测试连接` |
+| OpenAPI 3.0 导出 | 工具栏「导出 OpenAPI」/ `Apipost: 导出 OpenAPI`，写出 `.apipost/openapi.json` |
+| Markdown 文档导出 | 工具栏「导出 Markdown 文档」/ `Apipost: 导出接口文档`，写出 `.apipost/api.md` |
+| 上传或更新 | 开启设置 `updateExisting=1` 或执行 `Apipost: 上传或更新选中接口`，按云端 `target_id` 覆盖更新已有接口 |
+| 接口模型预览 | 请求区「模型」页签 / `Apipost: 预览接口模型`，展示请求与响应字段表及示例 JSON |
+| `.http` 路径补全 | `.http` 请求行输入 `/` 后的路径时补全上次扫描到的接口 |
 
 同时注册了 `contributes.endpoints`，接口会出现在 OpenIDEA 的
 **Search Everywhere** 和 HTTP Client 的接口视图里。
@@ -66,6 +71,7 @@ openidea-plugin link .           # 开发期：直接加载本目录
 - `net:localhost` / `net:127.0.0.1` 及对应 `net.http:`：在本机回环地址调试接口
 - `net:setting:defaultHost` / `net.http:setting:defaultHost`：调试设置里的默认 Host
 - `net:setting:serverUrl` / `net.http:setting:serverUrl` / `net:ask`：自建 Apipost 服务
+- `build.read`、`fs.read:~/.m2`、`fs.read:~/.gradle`：解析依赖 Jar 中的 DTO；不授权时自动降级
 
 发送调试请求依赖 OpenIDEA 的网络权限。首次升级到包含 `net:localhost` 等新权限的
 版本后，需要在 **Settings › Plugins › Apipost Helper › 权限** 中确认一次；
@@ -95,6 +101,8 @@ openidea-plugin link .           # 开发期：直接加载本目录
 | `debugEnvs` / `debugEnv` | 空 | 每行 `环境名=前置地址`；树工具栏可临时切换当前环境 |
 | `responseWrap` | `1` | 响应正文自动换行 |
 | `latestVersion` | 空 | 填写后状态栏在版本不一致时提示升级 |
+| `updateExisting` | `0` | `1` 时同步已有接口按云端 `target_id` 上传更新，`0` 跳过 |
+| `dependencyJars` | `1` | `1` 时解析 Maven/Gradle 依赖 Jar 里的 DTO，`0` 只扫项目源码 |
 
 Token 走系统钥匙串（`Apipost: 设置 Token`），不进配置、不进代码仓库。
 插件只把 secret 占位符放进请求头，由宿主填充明文。
@@ -119,7 +127,10 @@ form-data 的文件行只留占位，不写项目内路径。实际发出的请�
 - `target_id` 和 `param_id` 服务端只认数字，超过 16 位会被当占位符文本导致解析失败，
   所以统一压到 15 位（哈希取模）。`target_id` 由「方法 + 路径」决定，重复上传同一个接口会命中。
 - 重复上传返回 `10003`，会整批失败。上传前先拉 `/plugin/api/v1/list`，
-  已存在的直接跳过。云端返回的 id 有时是十进制有时是十六进制字符串，两种解释都收集后再比对。
+  默认跳过已存在的接口；开启 `updateExisting` 时把已有云端 `target_id` 放回上传报文
+  尝试覆盖更新，服务端仍拒绝时保留原接口并在结果里列出。云端返回的 id 有时是十进制
+  有时是十六进制字符串，两种解释都收集后再比对。
+- 上传结果按项目模块统计新增、更新、跳过、失败数量。
 
 ## 用法
 
@@ -143,22 +154,28 @@ form-data 的文件行只留占位，不写项目内路径。实际发出的请�
 - Javadoc `@param` / `@return` 描述
 - `@PathVariable` / `@RequestParam` / `@RequestBody` / `@RequestHeader` /
   `@CookieValue` / `@RequestPart`
+- Kotlin：`@RestController` / `@RequestMapping` / `fun` 参数 `name: Type`、`data class` 构造字段
+- JAX-RS：`@Path` / `@GET` / `@POST` / `@PUT` / `@DELETE` / `@PATCH` 与
+  `@PathParam` / `@QueryParam` / `@HeaderParam` / `@CookieParam` / `@FormParam`
+- OpenFeign：`@FeignClient(path = "…")` 接口与 Spring 映射注解
+- 依赖 Jar 内 DTO：字段、泛型签名、`@NotNull` / `@NotBlank` / `@Deprecated` / `@Schema(description)`
 - DTO 字段展开：支持 `Outer.Inner` 静态内部类、泛型、数组、嵌套对象，
   并沿 `extends` 向上追三层（覆盖分页基类）
 - `@NotNull` / `@NotBlank` / `@Schema(requiredMode)` 必填标记
 
-扫描策略：先用 Find in Files 检索 `@RestController` / `@Controller` 定位
-Controller 文件，只解析这些文件；请求体 DTO 再按类名反查声明位置补齐。
-不再逐个读取全部 `.java`，2357 个 Java 文件的项目只需读 62 个文件，
-约 1 秒完成。检索不可用或结果为空时自动退回文件遍历（上限 3000 个）。
+扫描策略：先用 Find in Files 检索 `@RestController` / `@Controller` /
+`@Path` / `@FeignClient` 定位 Controller 与 Feign 接口文件（`.java` / `.kt`），
+只解析这些文件；请求体 DTO 再按类名反查声明位置补齐。不再逐个读取全部源码，
+2357 个 Java 文件的项目只需读 62 个文件，约 1 秒完成。检索不可用或结果为空时
+自动退回文件遍历（上限 3000 个）。
 树底部会显示「接口数 · 扫描文件数」，触顶时提示可能不完整。
 
-第一版**不做**：
+已知限制：
 
-- 依赖 jar 里的类型解析（只扫项目内 `.java`）
+- 依赖 Jar 内 Controller 方法注解（当前只补 DTO；不解析 Jar 中的 Controller 方法）
 - 接口继承和自定义组合注解仅支持已识别的 Java 声明与显式注解映射，重载及跨包同名场景待验证
 - Web 登录（当前支持 Token 与账号密码登录；成功登录尚待真实账号验证）
-- Kotlin / Scala 源码（按范围决定不做）
+- Scala 源码（不做）
 
 ## 开发
 
@@ -170,8 +187,10 @@ openidea-plugin check .          # 只校验
 
 代码结构：
 
-- `src/scan.rs`：字符级 Spring 扫描器，屏蔽注释和字符串后按括号结构解析
+- `src/scan.rs`：字符级 Spring / Kotlin / JAX-RS / OpenFeign 扫描器，屏蔽注释和字符串后按括号结构解析
 - `src/apipost.rs`：Apipost 协议（团队树、上传报文）
+- `src/export.rs`：OpenAPI 3.0 与 Markdown 文档生成
+- `src/jar.rs`：Maven / Gradle 依赖 Jar 内 DTO 解析（带进程内缓存）
 - `src/http_file.rs`：`.http` 文本生成
 - `src/view.rs`：接口树渲染与 key 编解码
 - `src/web_view.rs`：Web 工具窗状态、消息协议与树/草稿序列化

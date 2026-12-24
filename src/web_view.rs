@@ -2,7 +2,7 @@
 //! 页面只负责绘制，接口树、调试草稿和响应都由 Rust 侧统一提供，
 //! 这样自动/手动两页与原有扫描、上传、历史能力保持同一份数据。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -65,7 +65,11 @@ pub fn parse_draft(value: Option<&Value>) -> Option<Draft> {
         cookies: rows("cookies"),
         form: rows("form"),
         urlencoded: rows("urlencoded"),
-        body: value.get("body").and_then(Value::as_str).unwrap_or_default().to_string(),
+        body: value
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         body_mode: parse_body_mode(
             value
                 .get("bodyMode")
@@ -92,19 +96,41 @@ pub fn parse_draft(value: Option<&Value>) -> Option<Draft> {
 }
 
 fn parse_row(value: &Value) -> Option<Row> {
-    let key = value.get("key").and_then(Value::as_str).unwrap_or_default().to_string();
-    let ty = value.get("type").and_then(Value::as_str).unwrap_or("string").to_string();
+    let key = value
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let ty = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("string")
+        .to_string();
     Some(Row {
         key,
-        value: value.get("value").and_then(Value::as_str).unwrap_or_default().to_string(),
+        value: value
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         file: value
             .get("file")
             .and_then(Value::as_bool)
             .unwrap_or_else(|| ty.eq_ignore_ascii_case("file")),
         ty,
-        required: value.get("required").and_then(Value::as_bool).unwrap_or(false),
-        description: value.get("description").and_then(Value::as_str).unwrap_or_default().to_string(),
-        enabled: value.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        required: value
+            .get("required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        description: value
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        enabled: value
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
     })
 }
 
@@ -148,6 +174,49 @@ pub fn api_json(api: &Api, key: &str) -> Value {
             "description": param.description,
         })).collect::<Vec<_>>(),
     })
+}
+
+/// 请求/响应模型预览：字段表 + 递归展开后的示例 JSON。
+pub fn model_json(api: &Api, classes: &HashMap<String, crate::scan::ClassInfo>) -> Value {
+    let fields_json = |fields: Vec<&crate::scan::Field>| -> Vec<Value> {
+        fields
+            .into_iter()
+            .map(|f| {
+                json!({
+                    "name": f.name,
+                    "type": f.ty,
+                    "required": f.required,
+                    "description": f.doc,
+                })
+            })
+            .collect()
+    };
+    let request = api
+        .params
+        .iter()
+        .find(|p| p.kind == crate::scan::ParamKind::Body)
+        .map(|body| {
+            let fields = crate::scan::type_fields(&body.ty, classes);
+            let (sample, _) = crate::scan::body_schema(api, classes);
+            json!({
+                "type": body.ty,
+                "fields": fields_json(fields),
+                "sample": sample,
+            })
+        });
+    let response = if api.returns.trim().is_empty() {
+        None
+    } else {
+        let fields = crate::scan::type_fields(&api.returns, classes);
+        let sample = crate::scan::type_value(&api.returns, classes);
+        Some(json!({
+            "type": api.returns,
+            "fields": fields_json(fields),
+            "sample": sample,
+            "description": api.returns_doc,
+        }))
+    };
+    json!({ "request": request, "response": response })
 }
 
 pub fn response_json(ex: &Exchange) -> Value {
@@ -213,11 +282,23 @@ fn status_text(status: u16) -> &'static str {
 
 /// 自动树按与原生树一致的「模块 › 包 › Controller › 接口」顺序输出扁平节点。
 pub fn auto_tree(apis: &[Api], root: &str, collapsed: &HashSet<String>) -> (Vec<Value>, usize) {
-    let mut grouped: BTreeMap<String, BTreeMap<String, BTreeMap<String, Vec<&Api>>>> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, BTreeMap<String, BTreeMap<String, Vec<&Api>>>> =
+        BTreeMap::new();
     for api in apis {
         let module = view::module_of(&api.file, root);
-        let package = if api.package.is_empty() { "(默认包)".to_string() } else { api.package.clone() };
-        grouped.entry(module).or_default().entry(package).or_default().entry(api.class_name.clone()).or_default().push(api);
+        let package = if api.package.is_empty() {
+            "(默认包)".to_string()
+        } else {
+            api.package.clone()
+        };
+        grouped
+            .entry(module)
+            .or_default()
+            .entry(package)
+            .or_default()
+            .entry(api.class_name.clone())
+            .or_default()
+            .push(api);
     }
     for packages in grouped.values_mut() {
         for classes in packages.values_mut() {
@@ -231,7 +312,10 @@ pub fn auto_tree(apis: &[Api], root: &str, collapsed: &HashSet<String>) -> (Vec<
     let mut total = 0;
     for (module, packages) in grouped {
         let module_key = view::module_key(&module);
-        let module_count: usize = packages.values().map(|classes| classes.values().map(Vec::len).sum::<usize>()).sum();
+        let module_count: usize = packages
+            .values()
+            .map(|classes| classes.values().map(Vec::len).sum::<usize>())
+            .sum();
         total += module_count;
         nodes.push(node(
             &module_key,
@@ -272,8 +356,16 @@ pub fn auto_tree(apis: &[Api], root: &str, collapsed: &HashSet<String>) -> (Vec<
                     None,
                 ));
                 for api in list {
-                    let label = if api.summary.is_empty() { api.name.clone() } else { api.summary.clone() };
-                    let label = if api.deprecated { format!("{label}（已废弃）") } else { label };
+                    let label = if api.summary.is_empty() {
+                        api.name.clone()
+                    } else {
+                        api.summary.clone()
+                    };
+                    let label = if api.deprecated {
+                        format!("{label}（已废弃）")
+                    } else {
+                        label
+                    };
                     let note = api.description.lines().next().unwrap_or("").trim();
                     let detail = if note.is_empty() {
                         format!("{} {}", api.method, api.path)
@@ -304,7 +396,10 @@ pub fn manual_tree(entries: &[ManualApi], collapsed: &HashSet<String>) -> (Vec<V
     let total = entries.iter().filter(|entry| entry.is_api()).count();
     let mut by_parent: BTreeMap<&str, Vec<&ManualApi>> = BTreeMap::new();
     for entry in entries {
-        by_parent.entry(entry.parent.as_str()).or_default().push(entry);
+        by_parent
+            .entry(entry.parent.as_str())
+            .or_default()
+            .push(entry);
     }
     for children in by_parent.values_mut() {
         children.sort_by(|a, b| a.sort.cmp(&b.sort).then(a.name.cmp(&b.name)));
@@ -322,7 +417,15 @@ pub fn manual_tree(entries: &[ManualApi], collapsed: &HashSet<String>) -> (Vec<V
         None,
     )];
     let mut visited = HashSet::new();
-    append_manual_children("0", manual_view::ROOT, 1, &by_parent, &mut visited, &mut nodes, None);
+    append_manual_children(
+        "0",
+        manual_view::ROOT,
+        1,
+        &by_parent,
+        &mut visited,
+        &mut nodes,
+        None,
+    );
     (nodes, total)
 }
 
@@ -335,7 +438,9 @@ fn append_manual_children(
     nodes: &mut Vec<Value>,
     collapsed: Option<&HashSet<String>>,
 ) {
-    let Some(children) = by_parent.get(parent_id) else { return };
+    let Some(children) = by_parent.get(parent_id) else {
+        return;
+    };
     for entry in children {
         // 损坏数据可能形成父子环，遇到重复 id 直接跳过。
         if !visited.insert(entry.id.clone()) {
@@ -363,12 +468,24 @@ fn append_manual_children(
             api_key.as_deref(),
         ));
         if folder {
-            append_manual_children(&entry.id, &key, depth + 1, by_parent, visited, nodes, collapsed);
+            append_manual_children(
+                &entry.id,
+                &key,
+                depth + 1,
+                by_parent,
+                visited,
+                nodes,
+                collapsed,
+            );
         }
     }
 }
 
-fn count_manual_apis(entry: &ManualApi, by_parent: &BTreeMap<&str, Vec<&ManualApi>>, seen: &mut HashSet<String>) -> usize {
+fn count_manual_apis(
+    entry: &ManualApi,
+    by_parent: &BTreeMap<&str, Vec<&ManualApi>>,
+    seen: &mut HashSet<String>,
+) -> usize {
     if !seen.insert(entry.id.clone()) {
         return 0;
     }
@@ -427,11 +544,15 @@ pub fn environment_json() -> (String, Vec<Value>) {
         "name": crate::debug::DEFAULT_ENV,
         "prefix": "",
     })];
-    items.extend(crate::debug::debug_envs().into_iter().map(|(name, prefix)| {
-        json!({
-            "name": name,
-            "prefix": prefix,
-        })
-    }));
+    items.extend(
+        crate::debug::debug_envs()
+            .into_iter()
+            .map(|(name, prefix)| {
+                json!({
+                    "name": name,
+                    "prefix": prefix,
+                })
+            }),
+    );
     (selected, items)
 }
