@@ -188,6 +188,7 @@
     if (api.response && (!hadResponse || activeTab === "response")) {
       activeTab = "response";
     }
+    if (api.apiKey && next.activeTab === "model") activeTab = "model";
     if (api.error) showToast(api.error, "error");
     renderAll();
   }
@@ -209,6 +210,11 @@
   }
 
   function renderAll() {
+    // 实现计划：重建页面前记录接口树的滚动位置和分栏高度，绘制完成后恢复。
+    const previousTree = document.getElementById("tree");
+    const scrollTop = previousTree?.scrollTop ?? 0;
+    const scrollLeft = previousTree?.scrollLeft ?? 0;
+    const gridRows = document.getElementById("workspace")?.style.gridTemplateRows;
     const toolbar =
       mode === "manual"
         ? [
@@ -262,12 +268,37 @@
         </div>
         <div class="toast" id="toast"></div>
       </div>`;
+    const workspace = document.getElementById("workspace");
+    if (workspace && gridRows) workspace.style.gridTemplateRows = gridRows;
     renderTree();
     renderRequest();
     bindSplitter();
+    const tree = document.getElementById("tree");
+    if (tree) {
+      tree.scrollTop = scrollTop;
+      tree.scrollLeft = scrollLeft;
+    }
+  }
+
+  // 实现计划：统一小写，将接口名称和地址拼接后逐字符向后匹配。
+  function matchesOrdered(text, needle) {
+    const lower = text.toLowerCase();
+    let start = 0;
+    for (const wanted of needle) {
+      const index = lower.indexOf(wanted, start);
+      if (index === -1) return false;
+      start = index + wanted.length;
+    }
+    return true;
   }
 
   function treeNodeMatches(node, needle) {
+    if (node.kind === "api") {
+      const name = node.searchName ?? node.label ?? "";
+      if (matchesOrdered(`${name} ${node.path ?? ""}`, needle)) {
+        return true;
+      }
+    }
     return [node.label, node.detail, node.method, node.path]
       .filter(Boolean)
       .some((value) => String(value).toLowerCase().includes(needle));
@@ -320,9 +351,10 @@
       </div>`;
       return;
     }
+    const parentKeys = new Set(nodes.map((node) => node.parent));
     host.innerHTML = nodes
       .map((node) => {
-        const hasChildren = nodes.some((item) => item.parent === node.key);
+        const hasChildren = parentKeys.has(node.key);
         const isCollapsed = collapsed.has(node.key);
         const twisty =
           hasChildren && node.expandable
@@ -492,7 +524,7 @@
         ${iconButton("copy", "复制响应", "copy-response")}
         ${iconButton("download", "保存响应", "download-response")}
         ${iconButton("code", "生成 .http", "open-http")}
-        ${iconButton("link", "复制完整地址", "copy-url")}
+        ${iconButton("link", "复制完整URL", "copy-url")}
         ${iconButton("gear", "调试设置", "debug-settings")}
       </div>
       <div class="url-row">
@@ -796,8 +828,9 @@
       items.push({ label: "导出 OpenAPI", action: "export-openapi", icon: "download", key: node.key });
       items.push({ label: "导出 Markdown", action: "export-markdown", icon: "save", key: node.key });
       items.push("-");
-      items.push({ label: "复制完整地址", action: "copy-url", icon: "copy", key: node.key });
-      items.push({ label: "复制接口路径", action: "copy-path", icon: "copy", key: node.key });
+      items.push({ label: "复制完整URL", action: "copy-url", icon: "copy", key: node.key });
+      items.push({ label: "复制URL", action: "copy-path", icon: "copy", key: node.key });
+      items.push({ label: "复制全部URL", action: "copy-all-paths", icon: "copy", key: node.key });
       if (mode === "manual") {
         items.push("-");
         items.push({ label: "重命名", action: "rename-manual", icon: "code", key: node.key });
@@ -982,13 +1015,15 @@
         post({ op: "openSource", key });
         break;
       case "copy-url":
-      case "copy-path": {
+      case "copy-path":
+      case "copy-all-paths": {
         const apiKey = apiKeyForNode(key);
         if (!apiKey) {
           showToast("先选择一个接口", "error");
           break;
         }
-        post({ op: action === "copy-url" ? "copyUrl" : "copyPath", key: apiKey });
+        const op = { "copy-url": "copyUrl", "copy-path": "copyPath", "copy-all-paths": "copyAllPaths" }[action];
+        post({ op, key: apiKey });
         break;
       }
       case "history":

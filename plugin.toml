@@ -13,7 +13,7 @@ wasm = "dist/plugin.wasm"
 activation = ["on-view:endpoints", "on-view:manual", "on-command:*"]
 
 [capabilities]
-required = ["project.read", "storage", "events", "secrets"]
+required = ["project.read", "editor.read", "storage", "events", "secrets"]
 optional = [
     "net:open.apipost.net",
     "net:localhost",
@@ -33,6 +33,7 @@ optional = [
 ]
 
 [capabilities.reasons]
+"editor.read" = "读取当前编辑器的源码和光标位置，用于类转 JSON 与复制请求体。"
 "net:open.apipost.net" = "同步接口到 Apipost 云端。"
 "net:localhost" = "调试本机 HTTPS 服务。"
 "net:127.0.0.1" = "调试本机 IPv4 回环服务。"
@@ -76,6 +77,12 @@ schema = "settings.upload.json"
 id = "refresh"
 title = "Apipost: 刷新接口树"
 category = "Apipost"
+
+[[contributes.commands]]
+id = "search-api-actions"
+title = "Apipost: 接口操作"
+category = "Apipost"
+hidden = true
 
 [[contributes.commands]]
 id = "export-openapi"
@@ -184,12 +191,17 @@ category = "Apipost"
 
 [[contributes.commands]]
 id = "copy-url"
-title = "Apipost: 复制完整地址"
+title = "Apipost: 复制完整URL"
 category = "Apipost"
 
 [[contributes.commands]]
 id = "copy-path"
-title = "Apipost: 复制接口路径"
+title = "Apipost: 复制URL"
+category = "Apipost"
+
+[[contributes.commands]]
+id = "copy-all-paths"
+title = "Apipost: 复制全部URL"
 category = "Apipost"
 
 [[contributes.commands]]
@@ -276,6 +288,10 @@ command = "copy-path"
 
 [[contributes.menus]]
 menu = "editor.context"
+command = "copy-all-paths"
+
+[[contributes.menus]]
+menu = "editor.context"
 command = "copy-body"
 
 [[contributes.menus]]
@@ -304,6 +320,10 @@ command = "preview-model"
 
 [[contributes.endpoints]]
 files = ["**/*.java", "**/*.kt"]
+
+[[contributes.searchCategories]]
+id = "apipost"
+title = "Apipost"
 
 [[contributes.providers]]
 kinds = ["line-markers"]

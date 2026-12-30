@@ -226,17 +226,12 @@ pub fn set_file(page: RequestPage, row: u32, path: &str, draft: &mut Draft) -> b
 
 /// 搜索关键字按接口名、路径、注释匹配，和官方 `Ctrl+\` 的行为一致。
 pub fn filter<'a>(apis: &'a [Api], query: &str) -> Vec<&'a Api> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = query.trim().to_lowercase();
     if q.is_empty() {
         return apis.iter().collect();
     }
     apis.iter()
-        .filter(|api| {
-            api.name.to_ascii_lowercase().contains(&q)
-                || api.path.to_ascii_lowercase().contains(&q)
-                || api.summary.to_ascii_lowercase().contains(&q)
-                || api.class_name.to_ascii_lowercase().contains(&q)
-        })
+        .filter(|api| api.matches_search(&q))
         .collect()
 }
 
@@ -245,7 +240,7 @@ pub fn render(apis: &[Api], query: &str, hint: &str) -> View {
     let list: Vec<ListItem> = filter(apis, query)
         .into_iter()
         .map(|api| {
-            let label = if api.summary.is_empty() { api.name.clone() } else { api.summary.clone() };
+            let label = api.display_name();
             ListItem::new(
                 &if api.file.is_empty() {
                     crate::view::manual_endpoint_key(api)

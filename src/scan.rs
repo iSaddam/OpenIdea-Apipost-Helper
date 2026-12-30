@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use openidea_plugin::{Error, Project, Task, TextQuery, host};
+use openidea_plugin::{Error, Position, Project, Task, TextQuery, host};
 
 /// 参数来源，决定上传到 Apipost 的哪个字段。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,11 +35,10 @@ pub struct Api {
     pub name: String,
     pub method: String,
     pub path: String,
-    /// 同一方法声明的其他路径（`@GetMapping({"a", "b"})`）。
-    /// 主路径单独放 `path`，避免上传时重复生成接口。
-    /// 目前只用于界面提示，保留完整信息便于后续按需上传。
-    #[allow(dead_code)]
-    pub alt_paths: Vec<String>,
+    /// 同一方法中路由的声明顺序，独立于接口树的排序。
+    pub route_order: usize,
+    /// 方法注解到方法体结束的源码字符范围，用于当前方法定位。
+    pub source_span: Option<(usize, usize)>,
     /// 路径写成了常量引用（`ApiPaths.USER`）时记录引用名，
     /// 等常量表收集齐后再回填到 `path`。
     pub path_ref: Option<String>,
@@ -96,7 +95,8 @@ impl ManualApi {
             name: self.name.clone(),
             method: self.method.clone(),
             path: self.path.clone(),
-            alt_paths: Vec::new(),
+            route_order: 0,
+            source_span: None,
             path_ref: None,
             base_path: String::new(),
             summary: self.name.clone(),
@@ -117,7 +117,7 @@ impl ManualApi {
 }
 
 impl Api {
-    /// 上传到 Apipost 的接口名：优先用注释首行，否则用方法名。
+    /// 接口显示名称，优先使用文档名称，其次使用映射注解的 name。
     pub fn display_name(&self) -> String {
         if self.summary.is_empty() {
             self.name.clone()
@@ -125,6 +125,72 @@ impl Api {
             self.summary.clone()
         }
     }
+
+    /// 名称在前、地址在后，逐字符向后匹配；needle 已在搜索入口转为小写。
+    pub fn matches_search(&self, needle: &str) -> bool {
+        matches_route_text(&self.display_name(), &self.path, needle)
+            || self.name.to_lowercase().contains(needle)
+            || self.description.to_lowercase().contains(needle)
+            || self.class_name.to_lowercase().contains(needle)
+    }
+
+    fn same_method(&self, other: &Api) -> bool {
+        self.file == other.file
+            && self.class_name == other.class_name
+            && self.package == other.package
+            && self.line == other.line
+            && self.column == other.column
+            && self.name == other.name
+    }
+}
+
+pub(crate) fn matches_route_text(name: &str, path: &str, needle: &str) -> bool {
+    let mut text = name
+        .chars()
+        .chain([' '])
+        .chain(path.chars())
+        .flat_map(char::to_lowercase);
+    needle.chars().all(|wanted| text.any(|ch| ch == wanted))
+}
+
+/// 取同一个源码方法的全部路径，按声明顺序去重。
+pub fn method_routes<'a>(apis: &'a [Api], target: &Api) -> Vec<&'a Api> {
+    let mut routes: Vec<_> = apis
+        .iter()
+        .filter(|api| !api.ignored && api.same_method(target))
+        .collect();
+    routes.sort_by_key(|api| api.route_order);
+    let mut seen = HashSet::new();
+    routes.retain(|api| seen.insert(api.path.as_str()));
+    routes
+}
+
+/// 当前光标所在接口方法的全部路由。
+pub fn routes_at_cursor<'a>(
+    apis: &'a [Api],
+    file: &str,
+    text: &str,
+    cursor: Position,
+) -> Vec<&'a Api> {
+    let offset = cursor_offset(text, cursor);
+    let target = apis
+        .iter()
+        .filter(|api| !api.ignored && api.file == file)
+        .filter_map(|api| {
+            let (start, end) = api.source_span?;
+            (start <= offset && offset <= end).then_some((api, end - start))
+        })
+        .min_by_key(|(_, width)| *width)
+        .map(|(api, _)| api)
+        .or_else(|| {
+            // 光标在注解行的缩进位置时，也允许复制该方法的 URL。
+            apis.iter()
+                .filter(|api| !api.ignored && api.file == file && api.line == cursor.line)
+                .min_by_key(|api| api.column)
+        });
+    target
+        .map(|api| method_routes(apis, api))
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -169,6 +235,8 @@ impl Field {
 #[derive(Clone, Debug, Default)]
 pub struct ClassInfo {
     pub name: String,
+    /// 源码中的字符范围，用于定位光标所在的类（包括内部类）。
+    pub source_span: Option<(usize, usize)>,
     pub package: String,
     pub doc: String,
     pub fields: Vec<Field>,
@@ -176,7 +244,7 @@ pub struct ClassInfo {
     pub parent: Option<String>,
     /// Controller 实现接口时需要保留 implements 的接口名，字段继承仍只看 parent。
     pub interfaces: Vec<String>,
-    pub base_path: String,
+    pub base_paths: Vec<String>,
     pub methods: Vec<Api>,
     pub method_names: HashSet<String>,
     pub controller: bool,
@@ -214,6 +282,94 @@ pub fn scan_text_with(
         &mut classes,
     );
     (apis, classes)
+}
+
+/// SDK 光标列号使用 UTF-16，解析器范围使用字符偏移。
+fn cursor_offset(text: &str, cursor: Position) -> usize {
+    let mut lines = text.split_inclusive('\n');
+    let offset: usize = lines
+        .by_ref()
+        .take(cursor.line as usize)
+        .map(|line| line.chars().count())
+        .sum();
+    let mut column = 0;
+    offset
+        + lines
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take_while(|ch| {
+                if column >= cursor.character {
+                    return false;
+                }
+                column += ch.len_utf16() as u32;
+                true
+            })
+            .count()
+}
+
+// 实现计划：定位当前源码类或接口方法，补全依赖类型，复用请求体 JSON 展开逻辑。
+/// 右键转换只解析当前文档及其引用类型，普通 DTO 无需存在于接口索引。
+pub fn editor_json(
+    project: &Project,
+    file: &str,
+    text: &str,
+    cursor: Position,
+    copy_body: bool,
+) -> Result<serde_json::Value, Error> {
+    let (apis, parsed_classes) = scan_text(file, text);
+    let offset = cursor_offset(text, cursor);
+    let filename = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    let filename = filename
+        .rsplit_once('.')
+        .map(|(name, _)| name)
+        .unwrap_or(filename);
+    let target = parsed_classes
+        .iter()
+        .filter_map(|info| {
+            let (start, end) = info.source_span?;
+            (start <= offset && offset <= end).then_some((info, end - start))
+        })
+        .min_by_key(|(_, size)| *size)
+        .map(|(info, _)| info)
+        .or_else(|| parsed_classes.iter().find(|info| info.name == filename))
+        .or_else(|| parsed_classes.first())
+        .ok_or("当前源码中未找到可转换的类")?;
+    let target_name = target.name.clone();
+    let api = if copy_body && target.controller {
+        let mut candidates = apis
+            .iter()
+            .filter(|api| api.class_name == target_name && !api.ignored);
+        candidates
+            .clone()
+            .filter(|api| (api.line, api.column) <= (cursor.line, cursor.character))
+            .max_by_key(|api| (api.line, api.column))
+            .or_else(|| candidates.next())
+    } else {
+        None
+    };
+    let mut classes = parsed_classes
+        .into_iter()
+        .map(|info| (info.name.clone(), info))
+        .collect::<HashMap<_, _>>();
+    let task = host::begin_task("Apipost: 解析 JSON 模型", true);
+    let selected_apis = api.map(std::slice::from_ref).unwrap_or_default();
+    let mut limit_hit = false;
+    resolve_classes(
+        project,
+        selected_apis,
+        &mut classes,
+        &mut limit_hit,
+        &task,
+        true,
+        &HashMap::new(),
+    )?;
+    crate::jar::resolve_classes(project, selected_apis, &mut classes);
+    if let Some(api) = api {
+        return Ok(body_schema(api, &classes).0);
+    }
+    let mut flat = Vec::new();
+    Ok(expand_type(&target_name, &classes, 0, &mut flat))
 }
 
 /// 每行 `自定义注解=Spring注解`；只接受已知 Spring 映射，避免误把无关注解当路由。
@@ -444,7 +600,7 @@ impl Src {
                 line += 1;
                 col = 0;
             } else {
-                col += 1;
+                col += self.c[k].len_utf16() as u32;
             }
         }
         (line, col)
@@ -749,14 +905,22 @@ impl Src {
                         );
                         let mut fields = self.kotlin_constructor_fields(paren + 1, paren_close);
                         apply_field_docs(&doc, &mut fields);
+                        let body_brace = brace.filter(|&b| {
+                            b > paren_close && !self.has_type_keyword_between(paren_close + 1, b)
+                        });
+                        let body_end = body_brace.and_then(|b| self.match_close(b));
                         classes.push(ClassInfo {
                             name: name.clone(),
+                            source_span: Some((
+                                pending.first().map(|a| a.start).or(doc_anchor).unwrap_or(i),
+                                body_end.unwrap_or(paren_close),
+                            )),
                             package: package.to_string(),
                             doc: doc.clone(),
                             fields,
                             parent: self.parent_of(j),
                             interfaces: self.interfaces_of(j, w == "interface"),
-                            base_path: String::new(),
+                            base_paths: Vec::new(),
                             methods: Vec::new(),
                             method_names: HashSet::new(),
                             controller: false,
@@ -764,11 +928,8 @@ impl Src {
                             ignored: has_ignore_annotation(&pending),
                             from_jar: false,
                         });
-                        let body_brace = brace.filter(|&b| {
-                            b > paren_close && !self.has_type_keyword_between(paren_close + 1, b)
-                        });
                         if let Some(b) = body_brace {
-                            if let Some(close) = self.match_close(b) {
+                            if let Some(close) = body_end {
                                 self.walk_class(
                                     package,
                                     file,
@@ -807,12 +968,16 @@ impl Src {
                             let interfaces = self.interfaces_of(j, w == "interface");
                             let info = ClassInfo {
                                 name: name.clone(),
+                                source_span: Some((
+                                    pending.first().map(|a| a.start).or(doc_anchor).unwrap_or(i),
+                                    close,
+                                )),
                                 package: package.to_string(),
                                 doc: doc.clone(),
                                 fields: Vec::new(),
                                 parent,
                                 interfaces,
-                                base_path: String::new(),
+                                base_paths: Vec::new(),
                                 methods: Vec::new(),
                                 method_names: HashSet::new(),
                                 controller: false,
@@ -918,16 +1083,11 @@ impl Src {
         // 类级忽略标记（`@ApiIgnore` / `@Hidden`）要作用到整个类的接口
         let class_ignored = has_ignore_annotation(class_anns);
         let class_mapped = mapped_annotations(class_anns, mappings);
-        let base_path = class_mapped
+        // 实现计划：读取类级全部路径，与方法级路径按声明顺序组合，每个组合生成独立接口。
+        let base_paths = class_mapped
             .iter()
             .find(|a| a.name == "RequestMapping" || a.name == "Path")
-            .map(|a| {
-                mapping_paths(std::slice::from_ref(a), &constants)
-                    .0
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default()
-            })
+            .map(|a| mapping_paths(std::slice::from_ref(a), constants).0)
             .or_else(|| {
                 class_anns
                     .iter()
@@ -936,8 +1096,10 @@ impl Src {
                     .and_then(|args| {
                         named_value(args, "path").or_else(|| named_value(args, "value"))
                     })
+                    .map(|path| vec![path])
             })
-            .unwrap_or_default();
+            .filter(|paths| !paths.is_empty())
+            .unwrap_or_else(|| vec![String::new()]);
 
         let mut i = body_start + 1;
         let mut pending: Vec<Ann> = Vec::new();
@@ -978,6 +1140,10 @@ impl Src {
                                 self.doc_before(pending.first().map(|a| a.start).unwrap_or(i));
                             classes.push(ClassInfo {
                                 name: full.clone(),
+                                source_span: Some((
+                                    pending.first().map(|a| a.start).unwrap_or(i),
+                                    close,
+                                )),
                                 package: package.to_string(),
                                 doc: doc.clone(),
                                 fields: Vec::new(),
@@ -988,7 +1154,7 @@ impl Src {
                                     self.parent_of(j)
                                 },
                                 interfaces: self.interfaces_of(j, w == "interface"),
-                                base_path: String::new(),
+                                base_paths: Vec::new(),
                                 methods: Vec::new(),
                                 method_names: HashSet::new(),
                                 controller: false,
@@ -1066,6 +1232,44 @@ impl Src {
                 continue;
             }
 
+            let mut advance = after + 1;
+            if self.kotlin {
+                let mut k = close + 1;
+                while k < body_end && !matches!(self.m[k], '{' | '=' | ';' | '\n') {
+                    k += 1;
+                }
+                if self.m.get(k) == Some(&'\n') {
+                    let next = self.skip_ws(k);
+                    if self.m.get(next) == Some(&'{') {
+                        k = next;
+                    }
+                }
+                if self.m.get(k) == Some(&'{') {
+                    advance = self.match_close(k).map(|c| c + 1).unwrap_or(k + 1);
+                } else if self.m.get(k) == Some(&'=') {
+                    let mut e = k;
+                    while e < body_end && self.m[e] != '\n' {
+                        e += 1;
+                    }
+                    advance = e + 1;
+                } else if k < body_end {
+                    advance = k + 1;
+                }
+            } else {
+                let end = if self.at(after, "throws") {
+                    (after..body_end)
+                        .find(|&k| matches!(self.m[k], '{' | ';'))
+                        .unwrap_or(after)
+                } else {
+                    after
+                };
+                advance = if self.m.get(end) == Some(&'{') {
+                    self.match_close(end).map(|c| c + 1).unwrap_or(end + 1)
+                } else {
+                    end + 1
+                };
+            }
+
             let name_start = {
                 let mut k = p;
                 while k > i && (self.m[k - 1].is_whitespace()) {
@@ -1100,47 +1304,36 @@ impl Src {
                         self.return_type(i, name_start)
                     };
                     let mut params = self.params_text(p + 1, close);
-                    apply_param_docs(&doc, &mut params);
-                    // Swagger 的 `@ApiOperation` 优先于 Javadoc 首行；
-                    // 两者都没有时保持方法名。
-                    let swagger_summary =
-                        annotation_value(&pending, "ApiOperation", &["value", "notes"]);
-                    let swagger_desc = annotation_value(&pending, "ApiOperation", &["notes"]);
-                    let (paths, path_ref) = mapping_paths(&mapped, &constants);
-                    // 一个方法声明多个路径时，按官方插件的做法展开成多个接口，
-                    // 第一个保留主路径，其余进入 alt_paths 供 UI 展示。
-                    let mut expanded: Vec<String> = paths
-                        .into_iter()
-                        .map(|sub| {
-                            let mut full = join_path(&base_path, &sub);
-                            if full.is_empty() {
-                                full = "/".into();
-                            }
-                            full
-                        })
-                        .collect();
-                    if expanded.is_empty() {
-                        expanded.push(if base_path.is_empty() {
-                            "/".into()
+                    // 实现计划：保留显式 HTTP 方法；未指定方法的 RequestMapping 按请求体推断。
+                    let http = http.unwrap_or_else(|| {
+                        if params.iter().any(|param| param.kind == ParamKind::Body) {
+                            "POST"
                         } else {
-                            join_path(&base_path, "")
-                        });
+                            "GET"
+                        }
+                    });
+                    apply_param_docs(&doc, &mut params);
+                    // 实现计划：优先使用接口文档名称，缺失时取映射注解 name。
+                    let summary = endpoint_summary(&doc, &mapped, &pending);
+                    let swagger_desc = annotation_value(&pending, "ApiOperation", &["notes"]);
+                    let (mut paths, path_ref) = mapping_paths(&mapped, constants);
+                    if paths.is_empty() {
+                        paths.push(String::new());
                     }
-                    let primary = expanded.remove(0);
                     let deprecated = is_deprecated(&pending, &doc);
                     let ignored = class_ignored || has_ignore_annotation(&pending);
-                    let api = Api {
+                    let mut api = Api {
                         name: method_name.clone(),
-                        method: http,
-                        path: primary,
-                        alt_paths: expanded,
+                        method: http.into(),
+                        path: String::new(),
+                        route_order: 0,
+                        source_span: Some((
+                            pending.first().map(|ann| ann.start).unwrap_or(i),
+                            advance.saturating_sub(1),
+                        )),
                         path_ref,
-                        base_path: base_path.clone(),
-                        summary: if swagger_summary.is_empty() {
-                            doc_summary(&doc)
-                        } else {
-                            swagger_summary
-                        },
+                        base_path: String::new(),
+                        summary,
                         description: if swagger_desc.is_empty() {
                             doc_body(&doc)
                         } else {
@@ -1158,37 +1351,29 @@ impl Src {
                         column,
                         manual_draft: None,
                     };
+                    let mut routes = Vec::new();
+                    let mut seen = HashSet::new();
+                    for base in &base_paths {
+                        for sub in &paths {
+                            let path = join_path(base, sub);
+                            if !seen.insert(path.clone()) {
+                                continue;
+                            }
+                            api.path = path;
+                            api.base_path = base.clone();
+                            api.route_order = routes.len();
+                            routes.push(api.clone());
+                        }
+                    }
                     if let Some(info) = classes.iter_mut().find(|c| c.name == class_name) {
-                        info.methods.push(api.clone());
+                        info.methods.extend(routes.iter().cloned());
                     }
                     if is_controller {
-                        apis.push(api);
+                        apis.extend(routes);
                     }
                 }
             }
 
-            let mut advance = after + 1;
-            if self.kotlin {
-                let mut k = close + 1;
-                while k < body_end && !matches!(self.m[k], '{' | '=' | ';' | '\n') {
-                    k += 1;
-                }
-                if self.m.get(k) == Some(&'{') {
-                    advance = self.match_close(k).map(|c| c + 1).unwrap_or(k + 1);
-                } else if self.m.get(k) == Some(&'=') {
-                    let mut e = k;
-                    while e < body_end && self.m[e] != '\n' {
-                        e += 1;
-                    }
-                    advance = e + 1;
-                } else if k < body_end {
-                    advance = k + 1;
-                }
-            } else if self.m.get(after) == Some(&'{') {
-                advance = self.match_close(after).map(|c| c + 1).unwrap_or(after + 1);
-            } else {
-                advance = after + 1;
-            }
             i = advance;
             pending.clear();
         }
@@ -1211,7 +1396,7 @@ impl Src {
                     }
                 }
                 info.fields = fields;
-                info.base_path = base_path;
+                info.base_paths = base_paths;
                 info.controller = is_controller;
             }
         }
@@ -1597,7 +1782,10 @@ fn split_top(text: &str, sep: char) -> Vec<String> {
     out
 }
 
-fn mapping_of(anns: &[Ann], constants: &HashMap<String, String>) -> Option<(String, String)> {
+fn mapping_of(
+    anns: &[Ann],
+    constants: &HashMap<String, String>,
+) -> Option<(Option<&'static str>, String)> {
     let jaxrs = anns.iter().find_map(|a| match a.name.as_str() {
         "GET" => Some("GET"),
         "POST" => Some("POST"),
@@ -1610,15 +1798,15 @@ fn mapping_of(anns: &[Ann], constants: &HashMap<String, String>) -> Option<(Stri
     });
     for a in anns {
         let m = match a.name.as_str() {
-            "GetMapping" => "GET",
-            "PostMapping" => "POST",
-            "PutMapping" => "PUT",
-            "DeleteMapping" => "DELETE",
-            "PatchMapping" => "PATCH",
+            "GetMapping" => Some("GET"),
+            "PostMapping" => Some("POST"),
+            "PutMapping" => Some("PUT"),
+            "DeleteMapping" => Some("DELETE"),
+            "PatchMapping" => Some("PATCH"),
             "RequestMapping" => request_method(a),
             _ => continue,
         };
-        return Some((m.into(), mapping_path(a)));
+        return Some((m, mapping_path(a)));
     }
     // JAX-RS 由 HTTP 方法注解加 @Path 共同声明，和 Spring 的 @GetMapping 对应
     if let Some(method) = jaxrs {
@@ -1627,7 +1815,7 @@ fn mapping_of(anns: &[Ann], constants: &HashMap<String, String>) -> Option<(Stri
             .into_iter()
             .find(|p| !p.is_empty())
             .unwrap_or_default();
-        return Some((method.into(), path));
+        return Some((Some(method), path));
     }
     None
 }
@@ -1792,6 +1980,22 @@ fn annotation_strings(args: &str, key: &str) -> Option<Vec<String>> {
 /// 取注解里某个属性的第一个字符串，兼容 `path = "/x"` 与 `value = "/x"`。
 fn named_value(args: &str, key: &str) -> Option<String> {
     annotation_strings(args, key).and_then(|items| items.into_iter().next())
+}
+
+fn endpoint_summary(doc: &str, mapped: &[Ann], annotations: &[Ann]) -> String {
+    let summary = doc_summary(doc);
+    if !summary.is_empty() {
+        return summary;
+    }
+    if let Some(name) = mapped
+        .iter()
+        .filter(|ann| is_mapping_annotation(&ann.name))
+        .filter_map(|ann| named_value(ann.args.as_deref()?, "name"))
+        .find(|name| !name.trim().is_empty())
+    {
+        return name.trim().to_string();
+    }
+    annotation_value(annotations, "ApiOperation", &["value", "notes"])
 }
 
 /// `@ApiIgnore` / `@Hidden` / `@JsonIgnore` 表示不对外暴露。
@@ -1972,14 +2176,22 @@ fn apply_field_docs(doc: &str, fields: &mut [Field]) {
     }
 }
 
-fn request_method(a: &Ann) -> &'static str {
-    let Some(args) = &a.args else { return "GET" };
-    for m in ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"] {
-        if args.contains(&format!("RequestMethod.{m}")) {
-            return m;
-        }
-    }
-    "GET"
+fn request_method(a: &Ann) -> Option<&'static str> {
+    let args = a.args.as_deref()?;
+    let value = split_top(args, ',').into_iter().find_map(|part| {
+        let (key, value) = named_arg(&part)?;
+        (key == "method").then(|| value.to_owned())
+    })?;
+    let methods = identifier_refs(&value);
+    [
+        "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE",
+    ]
+    .into_iter()
+    .find(|method| {
+        methods
+            .iter()
+            .any(|name| name.rsplit('.').next() == Some(*method))
+    })
 }
 
 /// 取 `value = "..."` / `path = "..."`，没有就用第一个字符串字面量。
@@ -2405,16 +2617,20 @@ fn parse_field(decl: &str, doc: &str) -> Option<Field> {
 pub struct ScanOutcome {
     pub apis: Vec<Api>,
     pub classes: HashMap<String, ClassInfo>,
+    /// 路径常量供编辑器实时解析当前接口时复用。
+    pub constants: HashMap<String, String>,
     /// 命中的 Controller 文件数，用于在界面上说明扫描范围。
     pub files: usize,
     /// 文本检索触顶，说明项目大到可能有遗漏。
     pub limit_hit: bool,
+    /// 请求体或继承关系的源码检索失败，接口仍可正常展示。
+    pub dto_search_failed: bool,
     /// 从依赖 Jar 补进来的 DTO 数量。
     pub jar_classes: usize,
 }
 
 /// 类级注解；`\b` 保证不会误伤 `@ControllerAdvice`。
-fn controller_query() -> TextQuery {
+fn controller_names() -> Vec<String> {
     let mut names = vec![
         "RestController".to_string(),
         "Controller".to_string(),
@@ -2428,8 +2644,12 @@ fn controller_query() -> TextQuery {
                 matches!(target.as_str(), "RestController" | "Controller").then_some(source)
             }),
     );
+    names
+}
+
+fn controller_query() -> TextQuery {
     TextQuery {
-        pattern: format!(r"@(?:{})\b", names.join("|")),
+        pattern: format!(r"@(?:{})\b", regex_names(&controller_names())),
         regex: true,
         case_sensitive: true,
         include: vec!["*.java".into(), "*.kt".into()],
@@ -2437,11 +2657,29 @@ fn controller_query() -> TextQuery {
     }
 }
 
-/// 按类名批量找 DTO 声明；正则长度有上限，所以一次只查一批。
-/// 只匹配简单类名：`FirewallForms.Query` 的声明行写的是 `class Query`。
+// 实现计划：校验待查类型、转义正则字面量，分批补全 DTO，并在查询失败时保留接口。
+/// 将源码和设置中的名称作为正则字面量，避免括号、美元符号等改变查询含义。
+fn regex_names(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| {
+            let mut escaped = String::new();
+            for ch in name.chars() {
+                if r"\.+*?()|[]{}^$".contains(ch) {
+                    escaped.push('\\');
+                }
+                escaped.push(ch);
+            }
+            escaped
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// 按类名批量找 DTO 声明，只匹配简单类名。
 fn class_query(names: &[String]) -> TextQuery {
     TextQuery {
-        pattern: format!(r"\b(?:class|interface|record)\s+({})\b", names.join("|")),
+        pattern: format!(r"\b(?:class|interface|record)\s+({})\b", regex_names(names)),
         regex: true,
         case_sensitive: true,
         include: vec!["*.java".into(), "*.kt".into()],
@@ -2452,6 +2690,11 @@ fn class_query(names: &[String]) -> TextQuery {
 /// 去掉外层限定名，只留最后一段，用于反查声明。
 fn simple_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
+}
+
+fn is_type_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(is_ident_start) && chars.all(is_ident_part)
 }
 
 /// 请求体真正要展开的类型名：`Result<UserVO>` 取 `UserVO`，`UserVO` 原样返回。
@@ -2523,15 +2766,24 @@ fn resolve_classes(
     apis: &[Api],
     classes: &mut HashMap<String, ClassInfo>,
     limit_hit: &mut bool,
-) -> Result<(), Error> {
+    task: &Task,
+    include_field_types: bool,
+    constants: &HashMap<String, String>,
+) -> Result<bool, Error> {
+    let mut search_failed = false;
+    let mut queried = HashSet::new();
+    let mut source_files = None;
     for _ in 0..3 {
-        let mut wanted: Vec<String> = Vec::new();
+        let mut wanted = HashSet::new();
         let mut push = |name: &str| {
-            let simple = simple_name(name);
-            if find_class(classes, name).is_some() || wanted.iter().any(|w| w == simple) {
+            let simple = simple_name(name).trim();
+            if !is_type_identifier(simple)
+                || find_class(classes, name).is_some()
+                || !queried.insert(simple.to_string())
+            {
                 return;
             }
-            wanted.push(simple.to_string());
+            wanted.insert(simple.to_string());
         };
         for api in apis {
             if let Some(ty) = body_type_name(api) {
@@ -2545,30 +2797,89 @@ fn resolve_classes(
             for interface in &info.interfaces {
                 push(interface);
             }
+            if include_field_types {
+                let mut field_types = HashSet::new();
+                for field in info
+                    .fields
+                    .iter()
+                    .filter(|field| field.is_data() && !field.deprecated)
+                {
+                    crate::jar::collect_type_names(&field.ty, &mut field_types);
+                }
+                for name in field_types {
+                    push(&name);
+                }
+            }
         }
         if wanted.is_empty() {
             break;
         }
-        // 400 个类名拼进正则约 4KB，远低于 16KB 的查询上限
-        wanted.truncate(400);
-        let found = project.search_text(&class_query(&wanted), 2_000)?;
-        *limit_hit |= found.limit_hit;
+        let mut wanted: Vec<_> = wanted.into_iter().collect();
+        wanted.sort();
         let mut seen = HashSet::new();
-        for m in found.matches {
-            let path = m.location.path;
-            if !seen.insert(path.clone()) {
-                continue;
+        // 分批查询全部类型，避免大项目的 DTO 在固定截断位置反复占满查询。
+        for batch in wanted.chunks(100) {
+            if task.is_cancelled() {
+                return Err(Error::Cancelled);
             }
-            let Ok(text) = project.read_file(&path) else {
-                continue;
+            task.report(0, None, Some("正在查找请求体与继承类型…"));
+            let paths = match project.search_text(&class_query(batch), 2_000) {
+                Ok(found) => {
+                    *limit_hit |= found.limit_hit;
+                    found
+                        .matches
+                        .into_iter()
+                        .map(|m| m.location.path)
+                        .collect::<Vec<_>>()
+                }
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) => {
+                    search_failed = true;
+                    host::log(
+                        openidea_plugin::LogLevel::Warn,
+                        &format!("Apipost DTO 检索失败：{error}"),
+                    );
+                    // 参考 Restful Toolkit 的文件枚举方式，按源码文件名补全常见 DTO。
+                    let files = source_files.get_or_insert_with(|| {
+                        let mut files = Vec::new();
+                        for glob in ["**/*.java", "**/*.kt"] {
+                            if let Ok(found) = project.find_files(glob, 20_000) {
+                                *limit_hit |= found.len() >= 20_000;
+                                files.extend(found);
+                            }
+                        }
+                        files
+                    });
+                    files
+                        .iter()
+                        .filter(|path| {
+                            let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                            let name = file.rsplit_once('.').map(|(name, _)| name).unwrap_or(file);
+                            batch.iter().any(|wanted| wanted == name)
+                        })
+                        .cloned()
+                        .collect()
+                }
             };
-            let (_, found_classes) = scan_text(&path, &text);
-            for info in found_classes {
-                classes.entry(info.name.clone()).or_insert(info);
+            for path in paths {
+                if task.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                task.report(0, None, Some(&path));
+                let Ok(text) = project.read_file(&path) else {
+                    continue;
+                };
+                let (_, found_classes) = scan_text_with(&path, &text, constants);
+                for info in found_classes {
+                    classes.entry(info.name.clone()).or_insert(info);
+                }
             }
         }
     }
-    Ok(())
+    Ok(search_failed)
 }
 
 /// 从接口继承注解与参数描述；控制器本身覆写的方法优先，避免产生两份路由。
@@ -2593,22 +2904,31 @@ fn inherit_interface_apis(apis: &mut Vec<Api>, classes: &HashMap<String, ClassIn
                 continue;
             }
             pending.extend(parent.interfaces.iter().cloned());
-            for method in &parent.methods {
+            for methods in parent
+                .methods
+                .chunk_by(|left, right| left.same_method(right))
+            {
+                let method = &methods[0];
                 if method.ignored || !inherited_names.insert(method.name.clone()) {
                     continue;
                 }
-                let mut inherited = method.clone();
-                // 父接口方法路径按 Controller 的类级路径拼接，导航仍指向真实声明处。
-                inherited.path = join_path(&controller.base_path, &method.path);
-                inherited.alt_paths = method
-                    .alt_paths
-                    .iter()
-                    .map(|path| join_path(&controller.base_path, path))
-                    .collect();
-                inherited.base_path = join_path(&controller.base_path, &method.base_path);
-                inherited.class_name = controller.name.clone();
-                inherited.package = controller.package.clone();
-                apis.push(inherited);
+                // 父接口的全部映射与 Controller 类级路径组合，导航仍指向真实声明处。
+                let mut seen = HashSet::new();
+                for base in &controller.base_paths {
+                    for method in methods {
+                        let path = join_path(base, &method.path);
+                        if !seen.insert(path.clone()) {
+                            continue;
+                        }
+                        let mut inherited = method.clone();
+                        inherited.path = path;
+                        inherited.base_path = join_path(base, &method.base_path);
+                        inherited.route_order = seen.len() - 1;
+                        inherited.class_name = controller.name.clone();
+                        inherited.package = controller.package.clone();
+                        apis.push(inherited);
+                    }
+                }
             }
         }
     }
@@ -2621,6 +2941,7 @@ pub fn scan_project(project: &Project, max_files: usize) -> Result<ScanOutcome, 
 
     let mut files: Vec<String> = Vec::new();
     let mut limit_hit = false;
+    let mut fallback_constants = HashMap::new();
     if let Ok(found) = project.search_text(&controller_query(), 10_000) {
         let mut seen = HashSet::new();
         for m in &found.matches {
@@ -2632,13 +2953,42 @@ pub fn scan_project(project: &Project, max_files: usize) -> Result<ScanOutcome, 
     }
     // 检索不可用或索引还没建好时结果是空的，这时退回遍历：
     // 上限压到能扫完的量级，宁可慢一点也不能让接口树空着。
-    if files.is_empty() {
-        let cap = max_files.min(3_000);
-        let mut all = project.find_files("**/*.java", cap as u32)?;
-        let kt = project.find_files("**/*.kt", cap as u32)?;
+    if files.is_empty() || limit_hit {
+        // 与 Restful Toolkit 一致，文件枚举上限与 Controller 数量上限分开计算。
+        // 先预筛源码，再计入 Controller 数量，避免普通业务类耗尽扫描额度。
+        let mut all = project.find_files("**/*.java", 20_000)?;
+        let kt = project.find_files("**/*.kt", 20_000)?;
+        limit_hit = all.len() >= 20_000 || kt.len() >= 20_000;
         all.extend(kt);
-        limit_hit = all.len() >= cap;
-        files = all;
+        all.sort();
+        all.dedup();
+        let names = controller_names();
+        let mut seen: HashSet<_> = files.iter().cloned().collect();
+        for (i, path) in all.iter().enumerate() {
+            if task.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            task.report(
+                i as u32,
+                Some(all.len() as u32),
+                Some("正在筛选 Controller…"),
+            );
+            if seen.contains(path) {
+                continue;
+            }
+            let Ok(text) = project.read_file(path) else {
+                continue;
+            };
+            if (text.contains("static") && text.contains("final") && text.contains("String"))
+                || (text.contains("const") && text.contains("val"))
+            {
+                fallback_constants.extend(scan_constants(&text));
+            }
+            if text.contains('@') && names.iter().any(|name| text.contains(name)) {
+                seen.insert(path.clone());
+                files.push(path.clone());
+            }
+        }
     }
     // 命中数超上限时先截断，宁可少扫也不要卡死整个调用
     let truncated = files.len() > max_files;
@@ -2646,9 +2996,22 @@ pub fn scan_project(project: &Project, max_files: usize) -> Result<ScanOutcome, 
 
     // 路径常量常单独放在 ApiPaths 之类的小文件里，先把项目内的常量收齐，
     // 否则 `@GetMapping(ApiPaths.USER)` 会退化成空路径。
-    let constants = collect_constants(project, &files, &task);
+    fallback_constants.extend(collect_constants(project, &files, &task));
+    let constants = fallback_constants;
     let (mut apis, mut classes) = scan_files_with(project, &files, Some(&task), &constants);
     limit_hit |= truncated;
+    task.report(0, None, Some("正在解析请求体字段…"));
+    let dto_search_failed = resolve_classes(
+        project,
+        &apis,
+        &mut classes,
+        &mut limit_hit,
+        &task,
+        false,
+        &constants,
+    )?;
+    let jar_classes = crate::jar::resolve_classes(project, &apis, &mut classes);
+    inherit_interface_apis(&mut apis, &classes);
     // 扫描时还没找到的常量引用，这里用完整常量表再补一次
     for api in &mut apis {
         if let Some(r) = &api.path_ref {
@@ -2659,11 +3022,6 @@ pub fn scan_project(project: &Project, max_files: usize) -> Result<ScanOutcome, 
             }
         }
     }
-    task.report(0, None, Some("正在解析请求体字段…"));
-    resolve_classes(project, &apis, &mut classes, &mut limit_hit)?;
-    let jar_classes = crate::jar::resolve_classes(project, &apis, &mut classes);
-    inherit_interface_apis(&mut apis, &classes);
-
     // `@ApiIgnore` / `@Hidden` 的接口不上树，也不参与上传
     apis.retain(|a| !a.ignored);
     // 同一方法多路径展开后，和别处声明的同方法同路径合并，避免重复上传
@@ -2680,8 +3038,10 @@ pub fn scan_project(project: &Project, max_files: usize) -> Result<ScanOutcome, 
     Ok(ScanOutcome {
         apis,
         classes,
+        constants,
         files: files.len(),
         limit_hit,
+        dto_search_failed,
         jar_classes,
     })
 }
@@ -2696,6 +3056,7 @@ fn collect_constants(
 ) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let mut files: Vec<String> = controllers.to_vec();
+    let mut seen: HashSet<_> = files.iter().cloned().collect();
     if let Ok(found) = project.search_text(
         &TextQuery {
             pattern: r"(?:static\s+final\s+String|const\s+val)".into(),
@@ -2707,7 +3068,7 @@ fn collect_constants(
         3_000,
     ) {
         for m in found.matches {
-            if !files.contains(&m.location.path) {
+            if seen.insert(m.location.path.clone()) {
                 files.push(m.location.path);
             }
         }
@@ -2851,6 +3212,12 @@ fn expand_type_with(
     if depth >= 4 {
         return serde_json::Value::Null;
     }
+    // 已解析的类名优先于集合、原始类型关键字，避免 AssetReq / PrintReq 被误当作集合或数字。
+    if !t.contains('<') && !t.ends_with("[]") {
+        if let Some(info) = find_class(classes, t) {
+            return expand_class(info, classes, depth, flat, with_parent);
+        }
+    }
     // 集合必须排在原始类型前判断：`List<String>` 也包含 string，
     // 先命中字符串会把整个数组/对象示例压成单值。
     if lower.contains("list")
@@ -2892,6 +3259,16 @@ fn expand_type_with(
     let Some(info) = find_class(classes, t) else {
         return serde_json::Value::Null;
     };
+    expand_class(info, classes, depth, flat, with_parent)
+}
+
+fn expand_class(
+    info: &ClassInfo,
+    classes: &HashMap<String, ClassInfo>,
+    depth: usize,
+    flat: &mut Vec<(String, Field)>,
+    with_parent: bool,
+) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
     let mut seen = HashSet::new();
     let mut cur = Some(info);
@@ -2927,4 +3304,309 @@ fn expand_type(
     flat: &mut Vec<(String, Field)>,
 ) -> serde_json::Value {
     expand_type_with(ty, classes, depth, flat, include_parent_field())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    #[test]
+    fn endpoint_names_and_paths_support_ordered_case_insensitive_search() {
+        let _mock = MockHost::install();
+        let (apis, _) = scan_text(
+            "GimbalController.java",
+            r#"@RestController
+            @RequestMapping("/web/device/gimbal/operate")
+            public class GimbalController {
+                /**
+                 * 转动云台到指定姿态, msgId = 100
+                 * @param req
+                 */
+                @PostMapping(value = {"/rotateGimbalAction", "/alternateAction"}, name = "注解中的其他名称")
+                public void rotate(@RequestBody String req) {}
+
+                @RequestMapping(value = "/named", name = "注解名称")
+                public void named() {}
+
+                @ApiOperation("Swagger 文档")
+                @GetMapping("/swagger")
+                public void swagger() {}
+
+                @GetMapping("/plain")
+                public void plain() {}
+            }"#,
+        );
+        assert_eq!(apis.len(), 5);
+        assert_eq!(apis[0].display_name(), "转动云台到指定姿态, msgId = 100");
+        assert_eq!(apis[1].display_name(), "转动云台到指定姿态, msgId = 100");
+        assert_eq!(apis[2].display_name(), "注解名称");
+        assert_eq!(apis[3].display_name(), "Swagger 文档");
+        assert_eq!(apis[4].display_name(), "plain");
+
+        for query in [
+            "云台姿态rotateGimbalAction",
+            "云台姿态ROTATEGIMBALAction",
+            "转云指姿rgA",
+            "/WEB/DEVICE/GIMBAL/OPERATE/ROTATEGIMBALACTION",
+            "云台姿态ALTernateAction",
+        ] {
+            let matched = crate::debug_view::filter(&apis, query);
+            assert_eq!(matched.len(), 1, "{query}");
+            assert_eq!(matched[0].name, "rotate");
+        }
+        for query in ["姿态云台", "rotateGimbalAction云台", "云云"] {
+            assert!(
+                crate::debug_view::filter(&apis, query).is_empty(),
+                "{query}"
+            );
+        }
+        assert_eq!(
+            crate::debug_view::filter(&apis, "注名NAMED")[0].name,
+            "named"
+        );
+
+        let (nodes, _) = crate::web_view::auto_tree(&apis, "", &HashSet::new());
+        let node = nodes
+            .iter()
+            .find(|node| node["path"] == "/web/device/gimbal/operate/rotateGimbalAction")
+            .unwrap();
+        assert_eq!(node["searchName"], "转动云台到指定姿态, msgId = 100");
+        assert!(nodes.iter().any(|node| node["path"]
+            == "/web/device/gimbal/operate/alternateAction"
+            && node["searchName"] == "转动云台到指定姿态, msgId = 100"));
+    }
+
+    #[test]
+    fn route_arrays_are_expanded_in_declaration_order() {
+        let _mock = MockHost::install();
+        let source = r#"@RestController
+            @RequestMapping(value = {"web", "mapi", "admin", "web"}, name = "摄像头")
+            public class CameraController {
+                @PostMapping(path = {"operate", "reset", "operate"})
+                public void control(@RequestBody String req) {}
+            }"#;
+        let (apis, _) = scan_text("CameraController.java", source);
+        let expected = [
+            "/web/operate",
+            "/web/reset",
+            "/mapi/operate",
+            "/mapi/reset",
+            "/admin/operate",
+            "/admin/reset",
+        ];
+        assert_eq!(
+            apis.iter().map(|api| api.path.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            apis.iter()
+                .enumerate()
+                .all(|(index, api)| api.route_order == index)
+        );
+        assert_eq!(method_routes(&apis, &apis[5]).len(), 6);
+        let (nodes, total) = crate::web_view::auto_tree(&apis, "", &HashSet::new());
+        assert_eq!(total, 6);
+        assert_eq!(nodes.iter().filter(|node| node["kind"] == "api").count(), 6);
+        let openapi: serde_json::Value = serde_json::from_str(&crate::export::openapi_json(
+            &apis,
+            &HashMap::new(),
+            "http://localhost",
+        ))
+        .unwrap();
+        assert_eq!(openapi["paths"].as_object().unwrap().len(), 6);
+        let http = crate::http_file::render_many(&apis, &HashMap::new(), "http://localhost");
+        assert!(http.starts_with("@host = http://localhost"));
+        for path in expected {
+            assert!(http.contains(&format!("POST {{{{host}}}}{path}")));
+        }
+        assert_eq!(
+            crate::apipost::plan_with_update(&apis, &[], false)
+                .fresh
+                .len(),
+            6
+        );
+
+        let (kotlin, _) = scan_text(
+            "CameraController.kt",
+            r#"@RestController
+            @RequestMapping(value = ["web", "mapi"])
+            class CameraController {
+                @PostMapping(path = ["operate", "reset"])
+                fun control(@RequestBody req: String) {}
+            }"#,
+        );
+        assert_eq!(
+            kotlin
+                .iter()
+                .map(|api| api.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/web/operate", "/web/reset", "/mapi/operate", "/mapi/reset"]
+        );
+    }
+
+    #[test]
+    fn inherited_interface_routes_keep_every_mapping() {
+        let _mock = MockHost::install();
+        let (_, interfaces) = scan_text(
+            "CameraApi.java",
+            r#"public interface CameraApi {
+            @PostMapping(path = {"/operate", "/reset"})
+            void control(@RequestBody String req);
+        }"#,
+        );
+        let (mut apis, controllers) = scan_text(
+            "CameraController.java",
+            r#"@RestController
+            @RequestMapping({"web", "mapi", "admin"})
+            public class CameraController implements CameraApi {}
+        "#,
+        );
+        let classes = interfaces
+            .into_iter()
+            .chain(controllers)
+            .map(|info| (info.name.clone(), info))
+            .collect();
+        inherit_interface_apis(&mut apis, &classes);
+        assert_eq!(
+            apis.iter().map(|api| api.path.as_str()).collect::<Vec<_>>(),
+            [
+                "/web/operate",
+                "/web/reset",
+                "/mapi/operate",
+                "/mapi/reset",
+                "/admin/operate",
+                "/admin/reset"
+            ]
+        );
+        assert!(apis.iter().all(|api| api.file == "CameraApi.java"));
+    }
+
+    #[test]
+    fn request_mapping_infers_post_only_when_method_is_unspecified_and_body_exists() {
+        let _mock = MockHost::install();
+        let (apis, _) = scan_text(
+            "ExampleController.java",
+            r#"@RestController
+            public class ExampleController {
+                @RequestMapping("/query")
+                public void query(@RequestParam String id) {}
+                @RequestMapping("/save")
+                public void save(@RequestBody String body) {}
+                @RequestMapping(path = "/optional")
+                public void optional(@RequestBody(required = false) String body) {}
+                @RequestMapping(path = "/put", method = RequestMethod.PUT)
+                public void put(@RequestBody String body) {}
+                @RequestMapping(path = "/get", method = RequestMethod.GET)
+                public void get(@RequestBody String body) {}
+                @RequestMapping(path = "/static", method = POST)
+                public void staticImport() {}
+                @RequestMapping("/RequestMethod.GET")
+                public void pathText(@RequestBody String body) {}
+                @GetMapping("/explicit-get")
+                public void explicitGet(@RequestBody String body) {}
+                @PostMapping("/explicit-post")
+                public void explicitPost() {}
+            }"#,
+        );
+        let actual: Vec<_> = apis
+            .iter()
+            .map(|api| (api.path.as_str(), api.method.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                ("/query", "GET"),
+                ("/save", "POST"),
+                ("/optional", "POST"),
+                ("/put", "PUT"),
+                ("/get", "GET"),
+                ("/static", "POST"),
+                ("/RequestMethod.GET", "POST"),
+                ("/explicit-get", "GET"),
+                ("/explicit-post", "POST"),
+            ]
+        );
+    }
+
+    #[test]
+    fn query_names_are_regex_literals() {
+        assert_eq!(
+            regex_names(&["User$Dto".into(), "broken)".into(), "A[B".into()]),
+            r"User\$Dto|broken\)|A\[B"
+        );
+        assert!(is_type_identifier("User$Dto"));
+        assert!(is_type_identifier("请求参数"));
+        assert!(!is_type_identifier("broken)"));
+        assert!(!is_type_identifier("User /* comment */"));
+    }
+
+    #[test]
+    fn dto_search_error_falls_back_to_source_file() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.add_file(
+            "UserDto.java",
+            "public class UserDto { public String name; }",
+        );
+        mock.on_search(|_, _| {
+            Err(Error::Invalid(
+                "Invalid regular expression: unopened group".into(),
+            ))
+        });
+        let (apis, scanned) = scan_text(
+            "UserController.java",
+            r#"@RestController
+            public class UserController {
+                @PostMapping("/user")
+                public void add(@RequestBody UserDto dto) {}
+            }"#,
+        );
+        assert_eq!(apis.len(), 1);
+        let mut classes = scanned
+            .into_iter()
+            .map(|info| (info.name.clone(), info))
+            .collect();
+        let project = mock.invocation().project().unwrap();
+        let task = host::begin_task("测试 DTO 检索", true);
+        let mut limit_hit = false;
+        assert!(
+            resolve_classes(
+                &project,
+                &apis,
+                &mut classes,
+                &mut limit_hit,
+                &task,
+                false,
+                &HashMap::new()
+            )
+            .unwrap()
+        );
+        assert!(classes.contains_key("UserDto"));
+        assert!(!limit_hit);
+    }
+
+    #[test]
+    fn fallback_filters_sources_before_applying_controller_limit() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.on_search(|_, _| Err(Error::Invalid("search unavailable".into())));
+        for index in 0..10 {
+            mock.add_file(&format!("A{index}.java"), "public class Other {}");
+        }
+        mock.add_file(
+            "ZController.java",
+            r#"@RestController
+            public class ZController {
+                @GetMapping("/hello")
+                public String hello() { return "hello"; }
+            }"#,
+        );
+        let project = mock.invocation().project().unwrap();
+        let result = scan_project(&project, 1).unwrap();
+        assert_eq!(result.apis.len(), 1);
+        assert_eq!(result.apis[0].path, "/hello");
+        assert_eq!(result.files, 1);
+        assert!(!result.limit_hit);
+    }
 }
