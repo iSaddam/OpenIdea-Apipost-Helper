@@ -107,16 +107,11 @@ pub fn render(apis: &[Api], collapsed: &HashSet<String>, hint: &str, root: &str,
             .button(Button::new("settings", "设置").icon("settings"));
     }
 
-    // 树内搜索和官方一致：按名称、路径、注释匹配，命中后只保留相关节点。
+    // 接口名称和路径按顺序字符匹配，命中后只保留相关节点。
+    let needle = query.trim().to_lowercase();
     let matched: Vec<&Api> = apis
         .iter()
-        .filter(|a| {
-            query.trim().is_empty()
-                || a.name.to_ascii_lowercase().contains(&query.to_ascii_lowercase())
-                || a.path.to_ascii_lowercase().contains(&query.to_ascii_lowercase())
-                || a.summary.to_ascii_lowercase().contains(&query.to_ascii_lowercase())
-                || a.description.to_ascii_lowercase().contains(&query.to_ascii_lowercase())
-        })
+        .filter(|api| api.matches_search(&needle))
         .collect();
     let grouped = group_by_module(&matched, root);
     for (module, packages) in grouped {
@@ -126,7 +121,7 @@ pub fn render(apis: &[Api], collapsed: &HashSet<String>, hint: &str, root: &str,
             TreeItem::new(&mk, &module)
                 .icon("module")
                 .detail(&format!("{module_count} 个接口"))
-                .expandable(!collapsed.contains(&mk)),
+                .expandable(!needle.is_empty() || !collapsed.contains(&mk)),
         );
         for (pkg, classes) in packages {
             let pk = package_key(&pkg, &module);
@@ -136,7 +131,7 @@ pub fn render(apis: &[Api], collapsed: &HashSet<String>, hint: &str, root: &str,
                     .parent(&mk)
                     .icon("package")
                     .detail(&format!("{count} 个接口"))
-                    .expandable(!collapsed.contains(&pk)),
+                    .expandable(!needle.is_empty() || !collapsed.contains(&pk)),
             );
             for (class, list) in classes {
                 let ck = controller_key(list[0]);
@@ -145,10 +140,10 @@ pub fn render(apis: &[Api], collapsed: &HashSet<String>, hint: &str, root: &str,
                         .parent(&pk)
                         .icon("class")
                         .detail(&format!("{} 个接口", list.len()))
-                        .expandable(!collapsed.contains(&ck)),
+                        .expandable(!needle.is_empty() || !collapsed.contains(&ck)),
                 );
                 for api in list {
-                    let label = if api.summary.is_empty() { api.name.clone() } else { api.summary.clone() };
+                    let label = api.display_name();
                     let label = if api.deprecated { format!("{label}（已废弃）") } else { label };
                     // 备注取 Javadoc 正文，官方树的备注列即来自这里。
                     let note = api.description.lines().next().unwrap_or("").trim().to_string();

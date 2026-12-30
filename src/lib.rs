@@ -4,6 +4,7 @@
 mod apipost;
 mod debug;
 mod debug_view;
+mod endpoint_search;
 mod export;
 mod http_file;
 mod jar;
@@ -18,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use openidea_plugin::details::{Details, Pane, Tab};
 use openidea_plugin::endpoints::{Endpoint, EndpointsProvider};
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, LineMarker, Providers};
+use openidea_plugin::search::{SearchPage, SearchProvider};
 use openidea_plugin::views::{Button, View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
     Error, Event, EventKind, Invocation, Location, NotificationLevel, PickItem, Plugin, Position,
@@ -60,6 +62,8 @@ pub struct Main {
     manual_selection: Option<String>,
     /// 上次扫描结果，按项目根路径缓存，切窗口时不会串数据。
     cache: Option<Cached>,
+    /// Search Everywhere 单独使用轻量索引，避免在搜索回调中构建 DTO。
+    search_index: Option<endpoint_search::SearchIndex>,
     /// Web 自动接口树当前选中的节点。
     auto_selection: Option<String>,
     /// 调试台草稿与历史；只在当前实例里保存，重启后历史从插件目录恢复。
@@ -83,12 +87,15 @@ pub struct Main {
     debug_table_row: Option<u32>,
     /// 当前打开的保存记录。
     debug_record: Option<usize>,
+    /// 从搜索操作中打开接口模型时，指示 Web 面板切换到模型页。
+    next_web_tab: Option<String>,
 }
 
 struct Cached {
     root: String,
     apis: Vec<Api>,
     classes: HashMap<String, ClassInfo>,
+    constants: HashMap<String, String>,
     /// 树底部显示扫描范围，便于判断有没有漏扫。
     hint: String,
 }
@@ -124,16 +131,60 @@ impl Main {
             .unwrap_or(draft)
     }
 
-    /// 找到光标所在文件里的第一个接口；右键动作多针对当前方法，取首个即可。
-    fn api_at_editor(&self, ctx: &Invocation) -> Option<Api> {
-        let editor = ctx.editor()?;
+    /// 找到光标所在方法按声明顺序排列的全部接口。
+    fn editor_routes(&self, ctx: &Invocation) -> Result<Vec<Api>, Error> {
+        let editor = ctx.editor().ok_or("把光标放到 Spring 接口方法上")?;
         let path = editor.path();
-        self.cache
-            .as_ref()?
-            .apis
+        let document = editor.document()?;
+        let cursor = editor
+            .selections()?
+            .first()
+            .map(|range| range.start)
+            .unwrap_or_default();
+        let mut constants = self
+            .cache
+            .as_ref()
+            .map(|cached| cached.constants.clone())
+            .unwrap_or_default();
+        constants.extend(scan::scan_constants(&document.text));
+        let (apis, classes) = scan::scan_text_with(&path, &document.text, &constants);
+        let routes = scan::routes_at_cursor(&apis, &path, &document.text, cursor);
+        if !routes.is_empty() {
+            return Ok(routes.into_iter().cloned().collect());
+        }
+        // 非 Controller 接口的映射由实现它的 Controller 决定，复用项目扫描结果。
+        let inherited = classes
             .iter()
-            .find(|a| a.file == path)
-            .cloned()
+            .filter(|class| class.is_interface)
+            .any(|class| {
+                !scan::routes_at_cursor(&class.methods, &path, &document.text, cursor).is_empty()
+            });
+        if inherited {
+            if let Some(cached) = &self.cache {
+                let routes = scan::routes_at_cursor(&cached.apis, &path, &document.text, cursor);
+                if !routes.is_empty() {
+                    return Ok(routes.into_iter().cloned().collect());
+                }
+            }
+        }
+        Err("把光标放到 Spring 接口方法上".into())
+    }
+
+    fn api_at_editor(&self, ctx: &Invocation) -> Option<Api> {
+        self.editor_routes(ctx).ok()?.into_iter().next()
+    }
+
+    /// 接口树中的任一路由均可回到同一个源码方法的全部路由。
+    fn routes_for<'a>(&'a self, api: &'a Api) -> Vec<&'a Api> {
+        if !api.file.is_empty() {
+            if let Some(cached) = &self.cache {
+                let routes = scan::method_routes(&cached.apis, api);
+                if !routes.is_empty() {
+                    return routes;
+                }
+            }
+        }
+        vec![api]
     }
 
     /// 当前接口的完整地址：Host 前缀 + 路径。
@@ -141,22 +192,86 @@ impl Main {
         format!("{}{}", http_file::default_host(), api.path)
     }
 
-    /// 接口的请求体示例，和生成 `.http`、调试台保持同一份数据。
-    fn request_body(&self, api: &Api) -> String {
-        let classes = self
-            .cache
-            .as_ref()
-            .map(|c| c.classes.clone())
-            .unwrap_or_default();
-        let (value, _) = scan::body_schema(api, &classes);
-        value.to_string()
+    /// 接口树和搜索操作共用同一套 URL 复制规则。
+    fn copy_api_urls(&self, key: &str, api: &Api, op: &str) -> Result<&'static str, Error> {
+        let routes = self.routes_for(api);
+        let first = routes[0];
+        let (text, message) = match op {
+            "copyPath" => (first.path.clone(), "URL 已复制。"),
+            "copyAllPaths" => (
+                routes
+                    .iter()
+                    .map(|route| route.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                "全部 URL 已复制。",
+            ),
+            _ => {
+                let empty = HashMap::new();
+                let classes = self
+                    .cache
+                    .as_ref()
+                    .map(|cached| &cached.classes)
+                    .unwrap_or(&empty);
+                let draft = self.draft_for(key, api, classes);
+                (debug::request_url(first, &draft), "完整 URL 已复制。")
+            }
+        };
+        host::copy_to_clipboard(&text)?;
+        Ok(message)
     }
 
-    /// 类转 JSON：把请求体 DTO 展开成示例 JSON 复制到剪贴板。
-    fn class_to_json(&self, api: &Api) -> Result<String, Error> {
-        let body = self.request_body(api);
-        host::copy_to_clipboard(&body)?;
-        Ok(body)
+    /// 搜索分类的操作结果使用宿主原生选单，复用接口树的命令。
+    fn search_api_actions(
+        &mut self,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
+        let id = arg
+            .filter(|id| id.starts_with(endpoint_search::KEY_PREFIX))
+            .ok_or("先选择一个 Apipost 接口操作结果")?;
+        self.ensure(ctx)?;
+        let api = self
+            .pick(Some(id))
+            .into_iter()
+            .next()
+            .ok_or("接口已失效，刷新后重试")?;
+        let actions = [
+            ("debug", "调试接口"),
+            ("open-source", "跳到源码"),
+            ("open-http", "生成 .http"),
+            ("upload", "上传到 Apipost"),
+            ("upload-update", "上传或更新到 Apipost"),
+            ("preview-model", "查看接口模型"),
+            ("export-openapi", "导出 OpenAPI"),
+            ("export-markdown", "导出 Markdown"),
+            ("copy-url", "复制完整URL"),
+            ("copy-path", "复制URL"),
+            ("copy-all-paths", "复制全部URL"),
+        ];
+        let items: Vec<_> = actions
+            .iter()
+            .map(|(key, label)| PickItem::new(key, label))
+            .collect();
+        let title = format!("Apipost · {} {}", api.method, api.path);
+        let Some(action) = host::pick(&title, &items)? else {
+            return Ok(None);
+        };
+        let key = view::endpoint_key(&api);
+        match action.as_str() {
+            "copy-url" | "copy-path" | "copy-all-paths" => {
+                let op = match action.as_str() {
+                    "copy-path" => "copyPath",
+                    "copy-all-paths" => "copyAllPaths",
+                    _ => "copyUrl",
+                };
+                Ok(Some(self.copy_api_urls(&key, &api, op)?.into()))
+            }
+            "debug" | "preview-model" => self.run_command(&action, ctx, Some(&key)),
+            "open-source" | "open-http" | "upload" | "upload-update" | "export-openapi"
+            | "export-markdown" => self.run_command(&action, ctx, Some(id)),
+            _ => Err("未知的 Apipost 接口操作".into()),
+        }
     }
 
     fn scan(&mut self, ctx: &Invocation) -> Result<(), Error> {
@@ -173,6 +288,9 @@ impl Main {
         }
         if out.limit_hit {
             hint.push_str(" · 已达到检索上限，可能不完整");
+        }
+        if out.dto_search_failed {
+            hint.push_str(" · DTO 检索异常，已尝试按文件名补全");
         }
         // 状态栏只显示数量，点一下仍是刷新，不额外占工具栏
         let mut text = format!("Apipost {}", out.apis.len());
@@ -192,37 +310,23 @@ impl Main {
                 command: Some("refresh".into()),
             },
         );
-        Self::save_endpoint_cache(&root, &out.apis);
+        self.search_index = Some(Self::save_endpoint_cache(&root, &out.apis));
         self.cache = Some(Cached {
             root,
             apis: out.apis,
             classes: out.classes,
+            constants: out.constants,
             hint,
         });
         Ok(())
     }
 
-    /// 把接口路径压成轻量缓存，供编辑器里的 .http 补全读取。
+    /// 把接口及源码位置压成轻量缓存，供 Search Everywhere 和 .http 补全读取。
     /// 缓存按项目根分开，多个项目窗口同时打开时不会互相串接口。
-    fn save_endpoint_cache(root: &str, apis: &[Api]) {
-        let list: Vec<serde_json::Value> = apis
-            .iter()
-            .map(|a| {
-                serde_json::json!({
-                    "method": a.method,
-                    "path": a.path,
-                    "summary": if a.summary.is_empty() { a.name.clone() } else { a.summary.clone() },
-                })
-            })
-            .collect();
-        let _ = host::storage::set(
-            &endpoints_cache_key(root),
-            &serde_json::json!({
-                "root": normalize_project_root(root),
-                "endpoints": list,
-            })
-            .to_string(),
-        );
+    fn save_endpoint_cache(root: &str, apis: &[Api]) -> endpoint_search::SearchIndex {
+        let index = endpoint_search::SearchIndex::from_apis(root, apis);
+        let _ = host::storage::set(&endpoints_cache_key(root), &index.to_json().to_string());
+        index
     }
 
     /// 读取手工接口列表；存储损坏时按空列表处理，不影响其他功能。
@@ -566,15 +670,23 @@ impl Main {
         let Some(cached) = &self.cache else {
             return Vec::new();
         };
+        let Some(key) = key else {
+            return cached.apis.clone();
+        };
+        if key.starts_with(endpoint_search::KEY_PREFIX) {
+            return cached
+                .apis
+                .iter()
+                .filter(|api| endpoint_search::api_id(api) == key)
+                .cloned()
+                .collect();
+        }
         let manual: Vec<Api> = self
             .manual
             .iter()
             .filter(|entry| entry.is_api())
             .map(|entry| self.manual_api_for_upload(entry))
             .collect();
-        let Some(key) = key else {
-            return cached.apis.clone();
-        };
         if let Some((line, method, path)) = view::parse_endpoint_key(key) {
             return cached
                 .apis
@@ -1230,6 +1342,11 @@ impl Main {
             _ => (None, None),
         };
         let model = api.as_ref().map(|api| web_view::model_json(api, &classes));
+        let active_tab = if mode == "auto" && api.is_some() {
+            self.next_web_tab.take()
+        } else {
+            None
+        };
         let (env, envs) = web_view::environment_json();
         let project = host::storage::get(KEY_PROJECT_LABEL)
             .ok()
@@ -1246,6 +1363,7 @@ impl Main {
             "api": api.as_ref().map(|api| web_view::api_json(api, api_key.as_deref().unwrap_or_default())),
             "draft": draft,
             "model": model,
+            "activeTab": active_tab,
             "response": response,
             "historyCount": api_key
                 .as_deref()
@@ -1416,28 +1534,20 @@ impl Main {
                 let key = request.get("key").and_then(serde_json::Value::as_str);
                 self.open_source(ctx, key)?;
             }
-            "copyUrl" | "copyPath" => {
+            "copyUrl" | "copyPath" | "copyAllPaths" => {
                 let key = request
                     .get("key")
                     .and_then(serde_json::Value::as_str)
                     .ok_or("先选择一个接口")?;
                 let api = self.find_api(key).ok_or("接口已失效，刷新后重试")?;
-                let text = if op == "copyPath" {
-                    api.path.clone()
-                } else {
-                    let classes = self
-                        .cache
-                        .as_ref()
-                        .map(|cached| cached.classes.clone())
-                        .unwrap_or_default();
-                    let draft = self.draft_for(key, &api, &classes);
-                    debug::request_url(&api, &draft)
-                };
-                host::copy_to_clipboard(&text)?;
-                self.post_web_payload(view_id, serde_json::json!({
-                    "type": "toast",
-                    "message": if op == "copyPath" { "接口路径已复制。" } else { "完整地址已复制。" },
-                }))?;
+                let message = self.copy_api_urls(key, &api, op)?;
+                self.post_web_payload(
+                    view_id,
+                    serde_json::json!({
+                        "type": "toast",
+                        "message": message,
+                    }),
+                )?;
             }
             "copyResponse" => {
                 let key = request
@@ -2192,10 +2302,6 @@ impl Plugin for Main {
     }
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
-        // 缓存还没建立时不用管，第一次 render 会全量扫描。
-        if self.cache.is_none() {
-            return;
-        }
         // 接口继承和常量可能跨文件；局部替换会留下过期路由，改由下次访问全量重扫。
         let changed = events.iter().any(|event| match event {
             Event::FilesChanged(files) => files
@@ -2203,11 +2309,24 @@ impl Plugin for Main {
                 .iter()
                 .chain(&files.modified)
                 .chain(&files.removed)
-                .any(|path| path.ends_with(".java")),
+                .any(|path| path.ends_with(".java") || path.ends_with(".kt")),
             Event::Other { kind, .. } if kind == "settings-changed" => true,
             _ => false,
         });
         if changed {
+            if let Some(root) = ctx.project().and_then(|project| project.root().ok()) {
+                let _ = host::storage::delete(&endpoints_cache_key(&root));
+                if self
+                    .search_index
+                    .as_ref()
+                    .is_some_and(|index| index.root == normalize_project_root(&root))
+                {
+                    self.search_index = None;
+                }
+            }
+            if self.cache.is_none() {
+                return;
+            }
             self.cache = None;
             // Web 页不需要宿主重新渲染；直接把最新树和选中项推回去。
             let _ = self.post_web_state(view::VIEW, ctx);
@@ -2222,6 +2341,7 @@ impl Plugin for Main {
         arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
         match id {
+            endpoint_search::ACTION_COMMAND => self.search_api_actions(ctx, arg),
             "refresh" => {
                 self.scan(ctx)?;
                 host::reveal_view(view::VIEW)?;
@@ -2241,6 +2361,7 @@ impl Plugin for Main {
                 {
                     self.auto_selection = Some(key);
                 }
+                self.next_web_tab = Some("model".into());
                 host::reveal_view(view::VIEW)?;
                 self.post_web_state(view::VIEW, ctx)?;
                 Ok(None)
@@ -2484,32 +2605,61 @@ impl Plugin for Main {
                 self.post_web_state(target, ctx)?;
                 Ok(None)
             }
-            // 官方插件在编辑器右键提供复制 URL / 路径 / 请求体 / 查询参数，这里对齐。
-            "copy-url" | "copy-path" | "copy-body" | "copy-query" | "class-json" => {
+            "copy-body" | "class-json" => {
+                let editor = ctx.editor().ok_or("请先打开 Java 或 Kotlin 源码")?;
+                let path = editor.path();
+                if !path.ends_with(".java") && !path.ends_with(".kt") {
+                    return Err("请先打开 Java 或 Kotlin 源码".into());
+                }
+                let project = ctx.project().ok_or("先打开一个项目")?;
+                let document = editor.document()?;
+                let cursor = editor
+                    .selections()?
+                    .first()
+                    .map(|range| range.start)
+                    .unwrap_or_default();
+                let value =
+                    scan::editor_json(&project, &path, &document.text, cursor, id == "copy-body")?;
+                host::copy_to_clipboard(&value.to_string())?;
+                let label = if id == "copy-body" {
+                    "请求体"
+                } else {
+                    "类 JSON"
+                };
+                host::notify(
+                    NotificationLevel::Info,
+                    "Apipost",
+                    &format!("{label}已复制到剪贴板。"),
+                );
+                Ok(None)
+            }
+            // 当前方法按声明顺序复制首条或全部 URL。
+            "copy-url" | "copy-path" | "copy-all-paths" | "copy-query" => {
                 self.ensure(ctx)?;
-                let api = self
-                    .api_at_editor(ctx)
-                    .ok_or("把光标放到 Spring 接口方法上")?;
+                let routes = self.editor_routes(ctx)?;
+                let api = &routes[0];
                 let text = match id {
-                    "copy-url" => self.full_url(&api),
+                    "copy-url" => self.full_url(api),
                     "copy-path" => api.path.clone(),
-                    "copy-body" => self.request_body(&api),
-                    "copy-query" => api
+                    "copy-all-paths" => routes
+                        .iter()
+                        .map(|route| route.path.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => api
                         .params
                         .iter()
                         .filter(|p| p.kind == scan::ParamKind::Query)
                         .map(|p| format!("{}={}", p.name, p.description))
                         .collect::<Vec<_>>()
                         .join("&"),
-                    _ => self.class_to_json(&api)?,
                 };
                 host::copy_to_clipboard(&text)?;
                 let label = match id {
-                    "copy-url" => "完整地址",
-                    "copy-path" => "接口路径",
-                    "copy-body" => "请求体",
-                    "copy-query" => "查询参数",
-                    _ => "请求体 JSON",
+                    "copy-url" => "完整URL",
+                    "copy-path" => "URL",
+                    "copy-all-paths" => "全部URL",
+                    _ => "查询参数",
                 };
                 host::notify(
                     NotificationLevel::Info,
@@ -2732,6 +2882,46 @@ impl Views for Main {
             _ => {}
         }
         Ok(())
+    }
+}
+
+impl SearchProvider for Main {
+    fn search(
+        &mut self,
+        category: &str,
+        query: &str,
+        limit: u32,
+        ctx: &Invocation,
+    ) -> Result<SearchPage, Error> {
+        if category != endpoint_search::CATEGORY || limit == 0 {
+            return Ok(SearchPage::default());
+        }
+        let Some(project) = ctx.project() else {
+            return Ok(SearchPage::default());
+        };
+        let root = project.root()?;
+        let root = normalize_project_root(&root);
+        if self
+            .search_index
+            .as_ref()
+            .is_none_or(|index| index.root != root)
+        {
+            self.search_index = self
+                .cache
+                .as_ref()
+                .filter(|cached| normalize_project_root(&cached.root) == root)
+                .map(|cached| endpoint_search::SearchIndex::from_apis(root, &cached.apis))
+                .or_else(|| {
+                    let raw = host::storage::get(&endpoints_cache_key(root)).ok()??;
+                    endpoint_search::SearchIndex::from_json(root, &raw)
+                });
+        }
+        // Search Everywhere 查询有严格的后台时限，未建立索引时由用户显式刷新。
+        Ok(self
+            .search_index
+            .as_ref()
+            .map(|index| index.search(&project, query, limit))
+            .unwrap_or_else(|| endpoint_search::refresh_hint(limit)))
     }
 }
 
@@ -2980,7 +3170,7 @@ impl Providers for Main {
         }
         let (apis, _) = scan::scan_text(&doc.path, &doc.text);
         apis.into_iter()
-            .filter(|a| !a.ignored)
+            .filter(|a| !a.ignored && a.route_order == 0)
             .map(|a| LineMarker {
                 line: a.line,
                 icon: Some("run".into()),
@@ -2997,4 +3187,306 @@ impl Providers for Main {
     }
 }
 
-register_plugin!(Main, views, endpoints, details, providers);
+register_plugin!(Main, views, endpoints, details, providers, search);
+
+#[cfg(test)]
+mod editor_json_tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    #[test]
+    fn apipost_search_uses_cached_routes_and_opens_native_actions() {
+        use openidea_plugin::search::SearchTarget;
+
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        let source = r#"@RestController
+@RequestMapping({"web/device/gimbal/operate", "mapi/device/gimbal/operate"})
+public class GimbalController {
+    /** 转动云台到指定姿态, msgId = 100 */
+    @PostMapping("/rotateGimbalAction")
+    public void rotate(@RequestBody String req) {}
+    @GetMapping(value = "/stop", name = "停止")
+    public void stop() {}
+}"#;
+        mock.add_file("GimbalController.java", source);
+        let mut plugin = Main::default();
+        let ctx = mock.invocation();
+        let category = endpoint_search::CATEGORY;
+        let initial = plugin.search(category, "", 50, &ctx).unwrap();
+        assert!(matches!(
+            &initial.items[0].target,
+            SearchTarget::Command { id, .. } if id == "refresh"
+        ));
+        assert!(plugin.cache.is_none());
+
+        plugin.scan(&ctx).unwrap();
+        let all = plugin.search(category, "", 50, &ctx).unwrap();
+        assert_eq!(all.items.len(), 4);
+        assert!(!all.has_more);
+        let limited = plugin.search(category, "", 1, &ctx).unwrap();
+        assert_eq!(limited.items.len(), 1);
+        assert!(limited.has_more);
+        assert!(
+            plugin
+                .search(category, "", 0, &ctx)
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        let page = plugin
+            .search(category, "云台姿态ROTATEGIMBALAction", 50, &ctx)
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        for item in &page.items {
+            assert!(item.title.contains("转动云台到指定姿态"));
+            let SearchTarget::Location(location) = &item.target else {
+                panic!("应为源码位置")
+            };
+            assert_eq!(location.path, "/project/GimbalController.java");
+            assert_eq!(location.range.start, Position::new(4, 4));
+        }
+        assert!(
+            plugin
+                .search(category, "姿态云台", 50, &ctx)
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert!(
+            plugin
+                .search("other", "", 50, &ctx)
+                .unwrap()
+                .items
+                .is_empty()
+        );
+
+        // 新实例仅使用持久化索引，搜索时没有执行整项目扫描。
+        let mut fresh = Main::default();
+        let page = fresh
+            .search(category, "云台姿态mapiROTATEGIMBALAction", 50, &ctx)
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(
+            page.items[0]
+                .title
+                .contains("/mapi/device/gimbal/operate/rotateGimbalAction")
+        );
+        assert!(fresh.cache.is_none());
+        assert_eq!(fresh.search_index.as_ref().unwrap().root, "/project");
+
+        let page = fresh
+            .search(category, "操作:云台姿态mapiROTATEGIMBALAction", 50, &ctx)
+            .unwrap();
+        let SearchTarget::Command { id, arg } = &page.items[0].target else {
+            panic!("应为接口操作命令")
+        };
+        assert_eq!(id, endpoint_search::ACTION_COMMAND);
+        for action in [
+            "copy-all-paths",
+            "copy-path",
+            "open-source",
+            "preview-model",
+        ] {
+            mock.answer_next_prompt(Some(&[action]));
+            fresh.run_command(id, &ctx, arg.as_deref()).unwrap();
+            match action {
+                "copy-all-paths" => assert_eq!(
+                    mock.clipboard().unwrap(),
+                    "/web/device/gimbal/operate/rotateGimbalAction\n/mapi/device/gimbal/operate/rotateGimbalAction"
+                ),
+                "copy-path" => assert_eq!(
+                    mock.clipboard().unwrap(),
+                    "/web/device/gimbal/operate/rotateGimbalAction"
+                ),
+                "open-source" => assert!(
+                    mock.opened_locations()
+                        .iter()
+                        .any(|(path, line, _)| path == "/project/GimbalController.java"
+                            && *line == 4)
+                ),
+                "preview-model" => assert!(mock.view_messages().iter().any(|(_, payload)| {
+                    serde_json::from_str::<serde_json::Value>(payload)
+                        .ok()
+                        .is_some_and(|value| value["activeTab"] == "model")
+                })),
+                _ => unreachable!(),
+            }
+        }
+        // 没有打开接口树的搜索实例也要在源码变化后丢弃旧索引。
+        let mut search_only = Main::default();
+        assert_eq!(
+            search_only
+                .search(category, "", 50, &ctx)
+                .unwrap()
+                .items
+                .len(),
+            4
+        );
+        search_only.handle_events(
+            &[Event::FilesChanged(openidea_plugin::FilesChanged {
+                modified: vec!["/project/GimbalController.java".into()],
+                ..Default::default()
+            })],
+            &ctx,
+        );
+        let invalidated = search_only.search(category, "", 50, &ctx).unwrap();
+        assert!(
+            matches!(&invalidated.items[0].target, SearchTarget::Command { id, .. } if id == "refresh")
+        );
+        // 搜索索引按项目隔离，其他项目不会显示上一项目的接口。
+        mock.set_project_root(Some("/other"));
+        let other = fresh
+            .search(category, "云台姿态", 50, &mock.invocation())
+            .unwrap();
+        assert!(
+            matches!(&other.items[0].target, SearchTarget::Command { id, .. } if id == "refresh")
+        );
+    }
+
+    #[test]
+    fn copy_urls_selects_current_method_and_preserves_declaration_order() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.set_setting("defaultHost", r#""http://localhost:10092""#);
+        let source = r#"@RestController
+@RequestMapping({"web", "mapi", "admin"})
+public class CameraController {
+    @GetMapping("/earlier")
+    public void earlier() {}
+    @PostMapping({"operate", "reset"})
+    public void control(@RequestBody String req) throws Exception {
+        System.out.println(req);
+    }
+    @GetMapping("/later")
+    public void later() {}
+}"#;
+        mock.add_file("CameraController.java", source);
+        mock.open_editor(
+            "/project/CameraController.java",
+            "java",
+            source,
+            &[(7, 20, 7, 20)],
+        );
+        let expected =
+            "/web/operate\n/web/reset\n/mapi/operate\n/mapi/reset\n/admin/operate\n/admin/reset";
+        let mut plugin = Main::default();
+        for (command, text) in [
+            ("copy-url", "http://localhost:10092/web/operate"),
+            ("copy-path", "/web/operate"),
+            ("copy-all-paths", expected),
+        ] {
+            plugin
+                .run_command(command, &mock.invocation(), None)
+                .unwrap();
+            assert_eq!(mock.clipboard().as_deref(), Some(text));
+        }
+        // 项目缓存按地址排序，与源码声明顺序不同。
+        let cached = plugin.cache.as_ref().unwrap();
+        let selected = cached
+            .apis
+            .iter()
+            .find(|api| api.path == "/admin/reset")
+            .unwrap();
+        let key = view::endpoint_key(selected);
+        assert_eq!(
+            cached
+                .apis
+                .iter()
+                .filter(|api| api.name == "control")
+                .count(),
+            6
+        );
+        for (op, text) in [
+            ("copyUrl", "http://localhost:10092/web/operate"),
+            ("copyPath", "/web/operate"),
+            ("copyAllPaths", expected),
+        ] {
+            plugin
+                .handle_web_message(
+                    web_view::AUTO_VIEW,
+                    &serde_json::json!({"op": op, "key": key}).to_string(),
+                    &mock.invocation(),
+                )
+                .unwrap();
+            assert_eq!(mock.clipboard().as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn both_copy_commands_convert_standalone_dto_from_editor() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        mock.open_editor(
+            "/project/LiveReq.java",
+            "java",
+            r#"import java.util.List;
+@Getter
+@Setter
+public class LiveReq {
+    private List<String> vhostList;
+    private List<String> appList;
+    private List<String> streamList;
+    private List<String> dataList;
+    private String vhost;
+    private String app;
+    private String stream;
+    private String clientId;
+    private String streamId;
+    private Boolean isPush;
+}"#,
+            &[(3, 13, 3, 13)],
+        );
+        let expected = serde_json::json!({
+            "vhostList": [""], "appList": [""], "streamList": [""], "dataList": [""],
+            "vhost": "", "app": "", "stream": "", "clientId": "", "streamId": "", "isPush": false
+        });
+        let mut plugin = Main::default();
+        for command in ["class-json", "copy-body"] {
+            plugin
+                .run_command(command, &mock.invocation(), None)
+                .unwrap();
+            let actual: serde_json::Value =
+                serde_json::from_str(&mock.clipboard().unwrap()).unwrap();
+            assert_eq!(actual, expected);
+            assert!(plugin.cache.is_none());
+        }
+    }
+
+    #[test]
+    fn copy_body_uses_current_controller_method_and_class_json_uses_inner_class() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        let source = r#"@RestController
+public class ApiController {
+    @GetMapping("/first")
+    public void first() {}
+    @PostMapping("/second")
+    public void second(@RequestBody AssetReq req) {}
+    public static class AssetReq {
+        private String name;
+    }
+}"#;
+        let mut plugin = Main::default();
+        mock.open_editor(
+            "/project/ApiController.java",
+            "java",
+            source,
+            &[(5, 17, 5, 17)],
+        );
+        plugin
+            .run_command("copy-body", &mock.invocation(), None)
+            .unwrap();
+        assert_eq!(mock.clipboard().unwrap(), r#"{"name":""}"#);
+        mock.open_editor(
+            "/project/ApiController.java",
+            "java",
+            source,
+            &[(6, 25, 6, 25)],
+        );
+        plugin
+            .run_command("class-json", &mock.invocation(), None)
+            .unwrap();
+        assert_eq!(mock.clipboard().unwrap(), r#"{"name":""}"#);
+    }
+}

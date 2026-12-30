@@ -356,11 +356,7 @@ pub fn auto_tree(apis: &[Api], root: &str, collapsed: &HashSet<String>) -> (Vec<
                     None,
                 ));
                 for api in list {
-                    let label = if api.summary.is_empty() {
-                        api.name.clone()
-                    } else {
-                        api.summary.clone()
-                    };
+                    let label = api.display_name();
                     let label = if api.deprecated {
                         format!("{label}（已废弃）")
                     } else {
@@ -532,6 +528,7 @@ fn node(
         "expandable": kind != "api",
         "method": method,
         "path": path,
+        "searchName": api.map(Api::display_name),
         "apiKey": api_key,
         "deprecated": deprecated,
     })

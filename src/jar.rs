@@ -44,6 +44,10 @@ pub fn resolve_classes(
     ) {
         return 0;
     }
+    let mut wanted = collect_wanted(apis, classes);
+    if wanted.is_empty() {
+        return 0;
+    }
     // 优先用宿主的依赖解析结果；Maven 尚未同步或缺少 build.read 时，
     // 直接从 pom / Gradle 构建文件收集坐标，保证本地仓库里的 DTO 仍能解析。
     let mut coordinates: Vec<(String, String, String)> = project
@@ -58,10 +62,6 @@ pub fn resolve_classes(
         .map(|dep| (dep.group, dep.artifact, dep.version))
         .collect();
     coordinates.extend(read_build_coordinates(project));
-    let mut wanted = collect_wanted(apis, classes);
-    if wanted.is_empty() {
-        return 0;
-    }
     let mut jars: Vec<String> = Vec::new();
     let mut seen_coords = HashSet::new();
     for (group, artifact, version) in coordinates {
@@ -825,12 +825,13 @@ fn parse_class(data: &[u8]) -> Option<ClassInfo> {
     let _ = deprecated;
     Some(ClassInfo {
         name: readable_name,
+        source_span: None,
         package: String::new(),
         doc: String::new(),
         fields,
         parent,
         interfaces,
-        base_path: String::new(),
+        base_paths: Vec::new(),
         methods: Vec::new(),
         method_names: HashSet::new(),
         controller: false,

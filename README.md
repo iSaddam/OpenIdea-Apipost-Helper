@@ -10,9 +10,10 @@
 
 | 功能 | 入口 |
 | --- | --- |
-| 自动接口树 | 右侧工具窗口 **Apipost › 自动 APIs** |
+| 自动接口树 | 右侧工具窗口 **Apipost › 自动 APIs**，类级与方法级多路径取笛卡尔积 |
 | 手动接口树 | **Apipost › 手动 APIs**：新建接口/目录、重命名、删除、调试、上传、拉取 |
-| 树内搜索 | 树工具栏「搜索」（可搜名称、路径、注释） |
+| 树内搜索 | 支持接口名称与地址联动的顺序模糊搜索，忽略英文字母大小写 |
+| Search Everywhere | 「Apipost」分类列出已扫描接口，按名称和地址搜索、跳转源码；输入 `操作:` 后再搜索接口可打开其操作菜单 |
 | 刷新扫描 | 树工具栏「刷新」/ `Apipost: 刷新接口树` |
 | 跳到源码 | 双击接口行，或右键「跳到源码」 |
 | 生成 `.http` | 树工具栏「生成 .http」，或右键接口/类/包 |
@@ -28,7 +29,7 @@
 | 响应详情 | 发送后自动进入 Response：Pretty / Raw / Preview / Headers / Cookie |
 | 保存记录查询 | `Apipost: 保存记录查询` / 工具菜单 |
 | 帮助与联系 | 工具菜单「Apipost: 帮助文档」「联系我们」 |
-| 复制地址/路径/请求体 | 编辑器右键「Apipost: 复制完整地址」等 |
+| 复制地址/路径/请求体 | 编辑器及接口树右键支持复制完整URL、复制URL和复制全部URL；单条按声明顺序取第一条，全部路径每行一条 |
 | 类转 JSON | 编辑器右键「Apipost: 类转 JSON」 |
 | 手工接口 | 手动 APIs 页签支持目录层级；调试台「保存请求」可保留非敏感参数与 Body |
 | 选择团队与项目 | `Apipost: 选择团队与项目` |
@@ -65,7 +66,8 @@ openidea-plugin link .           # 开发期：直接加载本目录
 
 首次加载会请求这些权限：
 
-- `project.read` / `storage` / `events` / `secrets`（必需）
+- `project.read` / `editor.read` / `storage` / `events` / `secrets`（必需）
+- `editor.read`：读取当前源码和光标位置，支持普通 DTO 类转 JSON 及复制接口请求体
 - `project.write`：把生成的 `.http` 写进项目的 `.apipost/` 目录
 - `net:open.apipost.net`：同步接口
 - `net:localhost` / `net:127.0.0.1` 及对应 `net.http:`：在本机回环地址调试接口
